@@ -15,7 +15,7 @@ updates:
 
   - package-ecosystem: gomod
     directory: /
-    vendor: true # updates vendor/ too; nix/daemon.nix builds from it (vendorHash = null)
+    # vendor/ is detected and updated automatically for gomod; nix/daemon.nix builds from it (vendorHash = null)
     schedule:
       interval: weekly
     commit-message:
