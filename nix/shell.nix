@@ -1,11 +1,13 @@
-{pkgs}:
+{
+  pkgs,
+  bun,
+}:
 pkgs.mkShell {
-  packages = with pkgs; [
+  packages = [bun] ++ (with pkgs; [
     go
     gopls
     gotools
     go-tools # staticcheck
-    bun
     openvpn
     wireguard-tools
     nftables
@@ -14,7 +16,7 @@ pkgs.mkShell {
     libsecret
     socat
     shellcheck
-  ];
+  ]);
 
   shellHook = ''
     echo "vpn-tui — development shell"

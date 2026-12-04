@@ -17,19 +17,16 @@
         inherit system;
       }));
     mk = pkgs: let
-      app = pkgs.callPackage ./nix/app.nix {inherit version;};
-    in rec {
-      vpn-tuid = pkgs.callPackage ./nix/daemon.nix {inherit version;};
-      vpn-tui = app.package;
-      default = pkgs.symlinkJoin {
-        name = "vpn-tui-all";
-        paths = [vpn-tuid vpn-tui];
-        meta.mainProgram = "vpn-tui";
-      };
-      bun-tests = app.tests;
+      default = pkgs.callPackage ./nix/package.nix {};
+    in {
+      inherit default;
+      vpn-tui = default;
+      inherit (default) vpn-tuid;
+      inherit (default.passthru) bun;
+      bun-tests = default.passthru.tests;
     };
   in {
-    packages = forAllSystems (system: pkgs: {inherit (mk pkgs) vpn-tuid vpn-tui default;});
+    packages = forAllSystems (system: pkgs: {inherit (mk pkgs) vpn-tuid vpn-tui default bun;});
 
     # nix/module.nix has no default package (also imported as-is by NUR); the flake supplies one.
     nixosModules.default = {
@@ -49,7 +46,10 @@
     });
 
     devShells = forAllSystems (system: pkgs: {
-      default = import ./nix/shell.nix {inherit pkgs;};
+      default = import ./nix/shell.nix {
+        inherit pkgs;
+        inherit (mk pkgs) bun;
+      };
     });
   };
 }

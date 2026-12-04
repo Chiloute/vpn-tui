@@ -2,11 +2,12 @@
   lib,
   version,
   stdenvNoCC,
-  bun,
+  callPackage,
   makeWrapper,
   libsecret,
   libnotify,
 }: let
+  bun = callPackage ./bun.nix {};
   root = lib.cleanSource ../.;
   src = lib.cleanSource ../app;
   # Bun dependencies: fixed-output derivation (network access allowed thanks to the output hash).
@@ -18,9 +19,22 @@
     nativeBuildInputs = [bun];
     dontConfigure = true;
     dontFixup = true;
+    preBuild = ''
+      found=$(grep -m1 -o '"lockfileVersion": *[0-9]*' bun.lock | grep -o '[0-9]*$')
+      if [ "''${found:-0}" -gt ${toString bun.passthru.lockfileVersion} ]; then
+        echo "error: bun.lock has lockfileVersion $found but the pinned Bun ${bun.version} reads at most ${toString bun.passthru.lockfileVersion}." >&2
+        echo "Regenerate it with the pinned Bun (nix develop -c bun install, in app/), or update the Bun version in nix/bun.nix." >&2
+        exit 1
+      fi
+    '';
     buildPhase = ''
+      runHook preBuild
       export HOME=$TMPDIR
-      bun install --frozen-lockfile --no-progress --os=linux --cpu=x64 --cpu=arm64
+      bun install --frozen-lockfile --no-progress --ignore-scripts --os=linux --cpu=x64 --cpu=arm64
+      # non-deterministic leftovers
+      rm -rf node_modules/.cache
+      find node_modules/.bin -type l -lname '/*' -delete 2>/dev/null || true
+      runHook postBuild
     '';
     installPhase = "cp -r node_modules $out";
     outputHashMode = "recursive";
@@ -28,7 +42,7 @@
     outputHash = "sha256-gpl9ntGRIKTTIgz14p/aBJ2sQ3DZCugwzH7ypBToYjs=";
   };
 in {
-  inherit nodeModules;
+  inherit nodeModules bun;
   package = stdenvNoCC.mkDerivation {
     pname = "vpn-tui";
     inherit version;
