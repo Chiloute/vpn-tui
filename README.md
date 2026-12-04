@@ -161,6 +161,8 @@ A new profile has an empty scope. Add the target networks (for example `10.10.0.
 | [docs/keys.md](docs/keys.md) | Key bindings of the TUI (generated). |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Branches, commits, checks before a pull request. |
 
+Update the TUI dependencies with `nix develop -c bash -c 'cd app && bun install'`, which uses the Bun pinned in `nix/bun.nix`. See [docs/development.md](docs/development.md) before changing them.
+
 ## Known limits
 
 The kill switch works at the firewall, not at the routing table: routes pushed by an OpenVPN server or `net_gateway` routes are not filtered. After a daemon restart, the daemon does not reconnect by itself. The full list is in [docs/security.md](docs/security.md#known-limits).

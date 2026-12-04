@@ -22,11 +22,13 @@ nix develop
 
 The shell provides `go`, `gopls`, `gotools`, `staticcheck` (`go-tools`), `bun`, `openvpn`, `wireguard-tools`, `nftables`, `iproute2`, `nmap`, `libsecret`, `socat` and `shellcheck`.
 
-Install the TUI dependencies once:
+Install or update the TUI dependencies with the Bun of the shell:
 
 ```bash
-cd app && bun install
+nix develop -c bash -c 'cd app && bun install'
 ```
+
+Always update dependencies this way, so `app/bun.lock` stays in sync: the `lockfile` job of `.github/workflows/nix.yml` fails when the lockfile drifts. The Bun version is set in one place, `nix/bun.nix` (pinned official binary), used by the dev shell and the Nix build, so end users do not need Bun. To change the Bun version, edit the version and hashes in `nix/bun.nix`, regenerate `app/bun.lock` with the command above and, if the dependencies change, update the `outputHash` of `nodeModules` in `nix/app.nix`.
 
 ## Unit tests
 
