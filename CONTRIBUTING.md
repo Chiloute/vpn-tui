@@ -24,7 +24,7 @@ Examples from the history: `feat(nft): generate kill switch ruleset and apply it
 From the repository root, in `nix develop` (see [docs/development.md](docs/development.md#development-shell)):
 
 ```bash
-gofmt -l .                                    # must print nothing
+gofmt -l daemon proto                         # must print nothing (vendor/ is excluded)
 go vet ./...
 go test ./...
 unshare -Urn go test -count=1 -p 1 ./...      # netns tests, no root needed
@@ -42,7 +42,7 @@ If you touch `nix/` or `flake.nix`, also run `nix flake check`. If you touch a s
 - **Do not weaken an allowlist to make one file pass.** The OpenVPN and WireGuard parsers are a security boundary (see [docs/security.md](docs/security.md)). A new accepted directive needs a reason in the pull request and a test, and a rejected directive needs a test too.
 - **No real secrets or real VPN files in the repository.** Test data in `daemon/internal/*/testdata/` must use placeholders.
 - **Netns tests share names.** They use the table `vpn_tui` and the interface `vpntui0` in their namespace, so run them with `-p 1`.
-- **Nix hashes.** After a change to `go.mod`, `go.sum` or `app/bun.lock`, update `vendorHash` in `nix/daemon.nix` and `outputHash` in `nix/app.nix`.
+- **Go dependencies are vendored.** After a change to `go.mod` or `go.sum`, run `go mod vendor` and commit `vendor/`. After a change to `app/bun.lock`, update `outputHash` in `nix/app.nix`.
 - **Keep the documentation true to the code.** When you change a flag, an exit code, a default or a rule, update the matching page in `docs/` in the same pull request.
 
 ## Security reports

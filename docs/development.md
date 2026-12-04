@@ -151,7 +151,7 @@ nix build            # both, in one output
 
 The flake supports `x86_64-linux` and `aarch64-linux`.
 
-The Go vendor hash (`nix/daemon.nix`, `vendorHash`) and the hash of the Bun dependencies (`nix/app.nix`, `outputHash`) are fixed values. Update them after any change to `go.mod`, `go.sum` or `app/bun.lock`: build once with a wrong hash and copy the hash Nix reports.
+Go dependencies are committed in `vendor/` (`vendorHash = null` in `nix/daemon.nix`): run `go mod vendor` after any change to `go.mod` or `go.sum`. The hash of the Bun dependencies (`nix/app.nix`, `outputHash`) is a fixed value: update it after any change to `app/bun.lock` by building once with a wrong hash and copying the hash Nix reports.
 
 ## `nix flake check`
 

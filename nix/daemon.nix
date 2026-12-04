@@ -7,7 +7,7 @@ buildGoModule rec {
   pname = "vpn-tuid";
   inherit version;
   src = lib.cleanSource ../.;
-  vendorHash = "sha256-3O+215G9KuNSYjFVDpDMyXrXNX3tYxFb+2zRnSz9IUw=";
+  vendorHash = null; # dependencies are committed in vendor/ (kept up to date by Dependabot)
   subPackages = ["daemon/cmd/vpn-tuid"];
   env.CGO_ENABLED = 0;
   env.GOTOOLCHAIN = "local";

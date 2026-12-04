@@ -1,0 +1,33 @@
+# One PR per group of modules that move together, so a breaking family
+# fails alone and the others still merge. Majors are never grouped: one PR each.
+version: 2
+updates:
+  - package-ecosystem: nix
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build(nix)
+    groups:
+      # a group PR is rebased in place instead of closed/reopened on every nixpkgs commit
+      nixpkgs:
+        patterns: ["nixpkgs"]
+
+  - package-ecosystem: gomod
+    directory: /
+    vendor: true # updates vendor/ too; nix/daemon.nix builds from it (vendorHash = null)
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build(daemon)
+    groups:
+      golang-x:
+        patterns: ["golang.org/x/*"]
+        update-types: [minor, patch]
+      netlink: # netlink, nftables and wgctrl share the mdlayher netlink stack
+        patterns:
+          - "github.com/vishvananda/*"
+          - "github.com/mdlayher/*"
+          - "github.com/google/nftables"
+          - "golang.zx2c4.com/*"
+        update-types: [minor, patch]
