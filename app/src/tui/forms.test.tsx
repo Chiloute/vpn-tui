@@ -78,7 +78,7 @@ test("listEntries filters on the typed prefix, directories first; pickEntry keep
   expect(pickEntry(dir + "/", { name: "sous", dir: true })).toBe(join(dir, "sous") + "/");
   expect(pickEntry(join(dir, "th"), { name: "thm-a.ovpn", dir: false })).toBe(join(dir, "thm-a.ovpn"));
   expect(pickEntry(dir + "/", { name: "..", dir: true })).toBe(dirname(dir) + "/");
-  expect(pickEntry("", { name: "..", dir: true })).toBe(dirname(homedir()) + "/");
+  expect(pickEntry("", { name: "..", dir: true })).toBe(join(dirname(homedir()), "/")); // join: HOME at the root level (Nix sandbox) gives "/", not "//"
   expect(pickEntry("~/", { name: ".config", dir: true })).toBe("~/.config/");
 });
 
