@@ -86,6 +86,8 @@ func fakeOpenVPN(mode string) {
 				fmt.Fprint(c, ">STATE:1700000000,CONNECTED,SUCCESS,10.8.0.6,203.0.113.1,1194,192.0.2.1,50000,\r\n")
 			case "password":
 				fmt.Fprint(c, ">PASSWORD:Need 'Auth' username/password\r\n")
+			case "sc":
+				fmt.Fprint(c, ">PASSWORD:Need 'Auth' username/password SC:1,Enter OTP\r\n")
 			default:
 				for _, s := range []string{"CONNECTING,,,,,,", "WAIT,,,,,,", "AUTH,,,,,,", "GET_CONFIG,,,,,,", "ASSIGN_IP,,,,,,",
 					"ADD_ROUTES,,,,,,", "CONNECTED,SUCCESS,10.8.0.6,203.0.113.1,1194,192.0.2.1,50000,"} {
@@ -316,6 +318,7 @@ func TestStartFailures(t *testing.T) {
 		{"fail", "exited"},
 		{"hang", "timeout"},
 		{"password", "authentication required"},
+		{"sc", "OTP required (static-challenge)"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			o := testOpts(t, tc.mode)

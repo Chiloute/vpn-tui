@@ -303,7 +303,11 @@ func (p *Process) consume() {
 				}
 				continue
 			}
-			p.fail(errors.New("authentication required"))
+			if p.o.OTP == "" && strings.Contains(n.Text, "SC:") {
+				p.fail(errors.New("OTP required (static-challenge)"))
+			} else {
+				p.fail(errors.New("authentication required"))
+			}
 		case "FATAL":
 			p.fail(fmt.Errorf("openvpn fatal: %s", n.Text))
 		}

@@ -145,3 +145,21 @@ func TestOpenVPNUpMissingInline(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
+
+func TestOpenVPNUpMissingOTP(t *testing.T) {
+	st := &profile.Store{Root: t.TempDir()}
+	st.Init()
+	conf := "client\nremote 192.0.2.1 1194\nauth-user-pass\nstatic-challenge \"Enter OTP\" 1\n"
+	if _, err := st.Import("openvpn", "o", "o2", conf); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := st.Get("o2")
+	run := t.TempDir()
+	_, _, err := OpenVPN{Store: st, RunDir: run, Bin: "/nonexistent"}.Up(context.Background(), p, state.Secrets{Username: "alice", Password: "pw"}, nil)
+	if !errors.Is(err, ErrSecrets) || !strings.Contains(err.Error(), "OTP required") {
+		t.Fatalf("%v", err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(run, "*")); len(left) != 0 {
+		t.Errorf("openvpn must not start, leftovers: %v", left)
+	}
+}

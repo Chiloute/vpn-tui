@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Chiloute/vpn-tui/daemon/internal/driver"
 	"github.com/Chiloute/vpn-tui/daemon/internal/events"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
 	"github.com/Chiloute/vpn-tui/daemon/internal/state"
@@ -317,6 +318,32 @@ func TestUpInlineInjectionNoLeak(t *testing.T) {
 	v := "-----BEGIN PRIVATE KEY-----\n</key>: x\nplugin \"/tmp/e.so\"\n-----END PRIVATE KEY-----\n"
 	m := req(t, path, "up", map[string]any{"id": "wg1", "secrets": map[string]any{"inline": map[string]any{"key": v}}})
 	if code(m) != CodeInvalidPar || strings.Contains(string(mustJSON(m)), "e.so") {
+		t.Errorf("%v", m)
+	}
+}
+
+// ovpnLiteral is the real OpenVPN driver with a literal endpoint (no DNS in tests).
+type ovpnLiteral struct{ driver.OpenVPN }
+
+func (ovpnLiteral) Endpoints(context.Context, *profile.Profile) ([]state.Endpoint, error) {
+	return []state.Endpoint{{IP: netip.MustParseAddr("192.0.2.1"), Port: 1194, Proto: "udp"}}, nil
+}
+
+func TestUpStaticChallengeNeedsOTP(t *testing.T) {
+	root, run := t.TempDir(), t.TempDir()
+	st := &profile.Store{Root: root}
+	st.Init()
+	conf := "client\nremote 192.0.2.1 1194\nauth-user-pass\nstatic-challenge \"Enter OTP\" 1\n"
+	if _, err := st.Import("openvpn", "sc", "sc1", conf); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &state.Manager{Drivers: map[string]state.Driver{"openvpn": ovpnLiteral{driver.OpenVPN{Store: st, RunDir: run, Bin: "/nonexistent"}}}, FW: state.NoopFirewall{},
+		Bus: events.NewBus(filepath.Join(run, "events.jsonl")), StatePath: filepath.Join(run, "state.json")}
+	s, _ := New()
+	s.Member, s.IdleTimeout, s.ReadTimeout, s.Store, s.Mgr = allow, time.Minute, 5*time.Second, st, mgr
+	path := serve(t, s)
+	m := req(t, path, "up", map[string]any{"id": "sc1", "secrets": map[string]any{"username": "u", "password": "p"}})
+	if e, _ := m["error"].(map[string]any); code(m) != CodeInvalidPar || e == nil || !strings.Contains(e["message"].(string), "OTP required") {
 		t.Errorf("%v", m)
 	}
 }

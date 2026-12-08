@@ -61,10 +61,22 @@ func needsAuth(c *ovpn.Config) bool {
 	return false
 }
 
+func needsOTP(c *ovpn.Config) bool {
+	for _, l := range strings.Split(string(c.Sanitized), "\n") {
+		if f := strings.Fields(l); len(f) > 0 && f[0] == "static-challenge" {
+			return true
+		}
+	}
+	return false
+}
+
 func (d OpenVPN) Up(ctx context.Context, p *profile.Profile, s state.Secrets, eps []state.Endpoint) (state.Tunnel, state.Info, error) {
 	c, err := d.config(p)
 	if err != nil {
 		return nil, state.Info{}, err
+	}
+	if needsOTP(c) && s.OTP == "" {
+		return nil, state.Info{}, fmt.Errorf("%w: OTP required (static-challenge)", ErrSecrets)
 	}
 	o := ovpn.StartOpts{Bin: d.Bin, RunDir: d.RunDir, ID: p.ID, Iface: Iface, Config: c,
 		User: d.User, Group: d.Group, ConnectTimeout: d.ConnectTimeout}
