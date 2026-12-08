@@ -116,25 +116,32 @@ func Build(s state.Spec, m Mode) (Ruleset, error) {
 	if err != nil {
 		return Ruleset{}, err
 	}
-	var common []Rule // scope + ipv6 block, shared by output and forward
+	var common []Rule // scope, shared by output and forward
 	if len(s4) > 0 {
 		common = append(common, drop(Rule{Daddr: s4, NotDaddr: x4}))
 	}
 	if len(s6) > 0 {
 		common = append(common, drop(Rule{Daddr: s6, NotDaddr: x6}))
 	}
-	if k.BlockIPv6 {
-		common = append(common, drop(Rule{IPv6Only: true}))
-	}
 	tun := accept(Rule{Oif: s.Iface})
 
 	out := append([]Rule{lo, tun}, eps...)
 	out = append(out, common...)
+	fwd := append([]Rule{tun}, common...)
+	if k.BlockIPv6 {
+		// IPv4 DNS already leaves outside the tunnel in this mode: dropping the
+		// IPv6 resolvers of resolv.conf only stalls resolvers (nmap rDNS hangs).
+		if k.AllowInternet && !s.Profile.DNS.Force {
+			out = append(out, accept(Rule{IPv6Only: true, Proto: "udp", Ports: []int{53}}),
+				accept(Rule{IPv6Only: true, Proto: "tcp", Ports: []int{53}}))
+		}
+		v6 := drop(Rule{IPv6Only: true})
+		out, fwd = append(out, v6), append(fwd, v6)
+	}
 	if s.Profile.DNS.Force {
 		dns := []int{53, 853}
 		out = append(out, drop(Rule{Proto: "udp", Ports: dns}), drop(Rule{Proto: "tcp", Ports: dns}))
 	}
-	fwd := append([]Rule{tun}, common...)
 	if !k.AllowInternet {
 		out, fwd = append(out, drop(Rule{})), append(fwd, drop(Rule{}))
 	}

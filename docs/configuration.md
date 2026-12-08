@@ -49,7 +49,7 @@ keyring_ref = "vpn-tui/thm"
 | `scope.learned` | list of CIDRs | yes | empty | Routes learned and accepted. |
 | `killswitch.enabled` | boolean | yes | `true` | Turns the firewall on. |
 | `killswitch.allow_internet` | boolean | yes | `true` | Allows traffic outside the scope. |
-| `killswitch.block_ipv6` | boolean | yes | `true` | Blocks all IPv6 outside the tunnel. |
+| `killswitch.block_ipv6` | boolean | yes | `true` | Blocks IPv6 outside the tunnel (except DNS, see below). |
 | `dns.servers` | list of IPs | yes | empty | At most 8, IP addresses without zone. |
 | `dns.force` | boolean | yes | `false` | Routes all DNS to these servers. |
 | `secrets.keyring_ref` | string | no | see below | `vpn-tui/<id>` or empty. |
@@ -70,7 +70,7 @@ An imported profile has an empty scope. Until you add one, the armed firewall pr
 
 - `enabled = false`: no firewall. The profile goes up and down without any nft table. When the tunnel drops, the state becomes `reconnecting`, with no lock.
 - `allow_internet = false`: any output that does not go through the tunnel, to `lo` or to a VPN endpoint is dropped.
-- `block_ipv6 = true`: any IPv6 packet outside the tunnel is dropped (except `lo` and the endpoints).
+- `block_ipv6 = true`: any IPv6 packet outside the tunnel is dropped (except `lo` and the endpoints). When `allow_internet = true` and `dns.force = false`, IPv6 DNS (port 53, UDP and TCP) is let through, like IPv4 DNS in that mode, so that the IPv6 resolvers of `resolv.conf` keep answering.
 
 #### `dns`
 

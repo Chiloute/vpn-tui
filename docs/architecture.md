@@ -185,9 +185,12 @@ Armed ruleset. Rules are evaluated in this order; conditional rules appear only 
 | 3 | `ip daddr <ip> <proto> dport <port> accept` (`ip6` for IPv6) | output | one per endpoint |
 | 4 | `ip daddr { scope.cidrs } ip daddr != { scope.exclude } drop` | output, forward | IPv4 scope not empty (the `!=` part only with `exclude`) |
 | 5 | same with `ip6 daddr` | output, forward | IPv6 scope not empty |
-| 6 | `meta nfproto ipv6 drop` | output, forward | `block_ipv6` |
-| 7 | `udp dport { 53, 853 } drop` and `tcp dport { 53, 853 } drop` | output | `dns.force` |
-| 8 | `drop` | output, forward | `allow_internet = false` |
+| 6 | `meta nfproto ipv6 udp dport 53 accept` and the same with `tcp` | output | `block_ipv6`, `allow_internet = true` and `dns.force = false` |
+| 7 | `meta nfproto ipv6 drop` | output, forward | `block_ipv6` |
+| 8 | `udp dport { 53, 853 } drop` and `tcp dport { 53, 853 } drop` | output | `dns.force` |
+| 9 | `drop` | output, forward | `allow_internet = false` |
+
+Rule 6 lets the system resolvers listed in `resolv.conf` (often IPv6 addresses of the home router) answer. In that mode IPv4 DNS already leaves outside the tunnel; without it, resolvers that wait for every server stall (for example the reverse DNS of `nmap`).
 
 Example with `allow_internet = true`, `block_ipv6 = true`, `dns.force = true` (`armed_allowtrue_v6true_dnstrue.nft`):
 

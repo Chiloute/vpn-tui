@@ -16,6 +16,7 @@ import (
 
 	"github.com/Chiloute/vpn-tui/daemon/internal/state"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 func needNetns(t *testing.T) {
@@ -161,4 +162,42 @@ func TestBehavior(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("disarmed", true, true, true)
+}
+
+func TestBehaviorIPv6DNS(t *testing.T) {
+	needNetns(t)
+	t.Cleanup(func() { DeleteTable() })
+	dummy(t, "eth6", "198.51.100.1/24")
+	e, _ := netlink.LinkByName("eth6")
+	a, _ := netlink.ParseAddr("fd00::1/64") // box resolver side, outside the tunnel
+	a.Flags = unix.IFA_F_NODAD
+	if err := netlink.AddrAdd(e, a); err != nil {
+		t.Fatal(err)
+	}
+	send := func(hp string) error {
+		c, err := net.Dial("udp", hp)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		_, err = c.Write([]byte("x"))
+		return err
+	}
+	s := spec(true, true, false, v4, nil, state.Endpoint{IP: netip4("203.0.113.7"), Port: 51820, Proto: "udp"})
+	if err := New().Arm(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := send("[fd00::5]:53"); err != nil {
+		t.Errorf("IPv6 DNS outside the tunnel blocked: %v", err)
+	}
+	if err := send("[fd00::5]:51820"); err == nil {
+		t.Error("other IPv6 traffic outside the tunnel not blocked")
+	}
+	s.Profile.DNS.Force = true // forced DNS: no exception
+	if err := New().Arm(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := send("[fd00::5]:53"); err == nil {
+		t.Error("IPv6 DNS not blocked with dns.force")
+	}
 }
