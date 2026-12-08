@@ -121,18 +121,24 @@ function Body() {
   const [helpOpen, setHelpOpen] = createSignal(false);
   const [panicOpen, setPanicOpen] = createSignal(false);
   const [root, setRoot] = createSignal<BoxRenderable>();
+  const copy = (v: string | null, fmt: (v: string) => string, what: string, none: string) => {
+    if (!v) return notify(none, { kind: "error" });
+    const text = fmt(v);
+    if (renderer.copyToClipboardOSC52(text)) notify(`${what} copied: ${text.replace(/\n/g, " ")}`, { kind: "success" });
+    else notify("Cannot copy: terminal lacks OSC52", { kind: "error" });
+  };
   // Global commands are limited to the root: modals (Portal) take focus and cut them off.
   bindCommands(bindings.profiles.filter((c) => c.scope === "global"), {
     "global.help": () => setHelpOpen((o) => !o),
     "global.quit": () => renderer.destroy(),
     "global.panic": () => setPanicOpen(true),
     "global.logs": () => setCurrentView("logs"),
-    "global.copyLhost": () => {
-      const ip = store.lhost();
-      if (!ip) return notify("No LHOST to copy", { kind: "error" });
-      if (renderer.copyToClipboardOSC52(ip)) notify(`LHOST copied: ${ip}`, { kind: "success" });
-      else notify("Cannot copy: terminal lacks OSC52", { kind: "error" });
+    "global.copyLhost": () => copy(store.lhost(), (ip) => ip, "LHOST", "No LHOST to copy"),
+    "global.copyScope": () => {
+      const cidrs = state().profiles.find((p) => p.id === state().status?.profile)?.scope.cidrs;
+      copy(cidrs?.length ? cidrs.join("\n") : null, (t) => t, "Scope", "No active scope to copy");
     },
+    "global.copyExport": () => copy(store.lhost(), (ip) => `export LHOST=${ip}`, "Export", "No LHOST to copy"),
   }, root);
   onMount(() => root()?.focus());
 

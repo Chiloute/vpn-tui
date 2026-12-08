@@ -299,3 +299,16 @@ SECRETTC
   await h.store.toggle("x");
   expect(h.calls.find((c) => c.method === "up")!.params).toEqual({ id: "x", secrets: st });
 });
+
+test("toggle: OTP required -> returns otp without error, retry sends secrets.otp", async () => {
+  const h = harness({
+    profiles: [profile("a", { has_secrets: true })],
+    handlers: { up: (p) => { if (!p.secrets.otp) throw new RpcError(-32000, "OTP required"); return { ok: true }; } },
+  });
+  h.setSecrets({ username: "u", password: "p" });
+  expect(await h.store.toggle("a")).toBe("otp");
+  expect(h.store.getState().lastError).toBeNull();
+  expect(h.store.getState().busy).toBeNull();
+  expect(await h.store.toggle("a", "123456")).toBeUndefined();
+  expect(h.calls.filter((c) => c.method === "up")[1]!.params).toEqual({ id: "a", secrets: { username: "u", password: "p", otp: "123456" } });
+});

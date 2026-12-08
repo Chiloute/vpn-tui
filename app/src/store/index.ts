@@ -109,7 +109,11 @@ export function createStore(overrides: Partial<Deps> = {}) {
     }
   }
 
-  async function up(id: string) {
+  /** Thrown by up when the daemon wants a static-challenge code: the UI asks for it and retries with `otp`. */
+  class OtpRequired extends Error {}
+  const needsOtp = (e: unknown) => e instanceof RpcError && /OTP required/i.test(e.message);
+
+  async function up(id: string, otp?: string) {
     const { profiles } = (await d.call("list", undefined, sock)) as unknown as { profiles: Profile[] };
     const p = profiles.find((x) => x.id === id);
     if (!p) throw new Error(`Unknown profile: ${id}`);
@@ -124,7 +128,13 @@ export function createStore(overrides: Partial<Deps> = {}) {
       if (!secrets) throw new Error(`secrets not found in the keyring for ${id}: re-import the profile`);
       params = { id, secrets };
     }
-    await d.call("up", params, { ...sock, timeoutMs: 90_000 });
+    if (otp) params = { id, secrets: { ...(params.secrets as object | undefined), otp } };
+    try {
+      await d.call("up", params, { ...sock, timeoutMs: 90_000 });
+    } catch (e) {
+      if (!otp && needsOtp(e)) throw new OtpRequired();
+      throw e;
+    }
     await refresh();
   }
 
@@ -207,13 +217,21 @@ export function createStore(overrides: Partial<Deps> = {}) {
       if (timer) clearTimeout(timer);
       sub?.close();
     },
-    toggle(id: string) {
+    /** Resolves to "otp" when the daemon needs a one-time code: call again with `otp`. */
+    toggle(id: string, otp?: string): Promise<unknown> {
       const active = state.status?.profile === id && state.status.state !== "disarmed";
       // "reconnect": switch from another active profile
       const kind = active ? "down" : state.status?.state === "armed" ? "reconnect" : "up";
       return act(kind, async () => {
         if (active) await d.call("down", undefined, sock);
-        else return up(id);
+        else {
+          try {
+            return await up(id, otp);
+          } catch (e) {
+            if (e instanceof OtpRequired) return "otp" as const;
+            throw e;
+          }
+        }
         await refresh();
       });
     },

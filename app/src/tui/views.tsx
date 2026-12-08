@@ -5,7 +5,7 @@ import { notify } from "ilovetui/context";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import type { RpcEvent } from "../rpc/client";
 import type { Profile, State } from "../store";
-import { Confirm, Header, ViewPane, selectedId, setFormMode, setSelectedId } from "./common";
+import { Confirm, FilterPrompt, Header, OtpPrompt, ViewPane, selectedId, setFormMode, setSelectedId } from "./common";
 import { useTui } from "./ctx";
 import { EditView } from "./edit-view";
 import { ImportView } from "./import-view";
@@ -15,11 +15,25 @@ export { loadingLabel } from "./common";
 const isActive = (s: State, id: string) => s.status?.profile === id && s.status.state !== "disarmed";
 const dot = (p: Profile) => (theme as unknown as Record<string, string>)[p.color.toLowerCase()] ?? theme.primary;
 
+const trunc = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const matches = (p: Profile, f: string) => [p.name, p.id, ...p.tags].some((x) => x.toLowerCase().includes(f.trim().toLowerCase()));
+/** Filtered profiles grouped by first tag (alphabetical, untagged last): the order shown and numbered 1-9. */
+export function groupProfiles(all: Profile[], filter: string): { tag: string; items: Profile[] }[] {
+  const g = new Map<string, Profile[]>();
+  for (const p of all) if (matches(p, filter)) g.set(p.tags[0] ?? "", [...(g.get(p.tags[0] ?? "") ?? []), p]);
+  return [...g].sort(([a], [b]) => (a === "" ? 1 : b === "" ? -1 : a.localeCompare(b))).map(([tag, items]) => ({ tag, items }));
+}
+
 function Profiles() {
   const { store, state, bindings } = useTui();
   const [askDelete, setAskDelete] = createSignal(false);
   const [askScope, setAskScope] = createSignal(false);
-  const profiles = () => state().profiles;
+  const [switchTo, setSwitchTo] = createSignal<Profile | null>(null);
+  const [otpFor, setOtpFor] = createSignal<string | null>(null);
+  const [filter, setFilter] = createSignal("");
+  const [filtering, setFiltering] = createSignal(false);
+  const groups = createMemo(() => groupProfiles(state().profiles, filter()));
+  const profiles = createMemo(() => groups().flatMap((g) => g.items));
   const idx = createMemo(() => Math.max(0, profiles().findIndex((p) => p.id === selectedId())));
   const cur = () => profiles()[idx()];
   const move = (key: string) => {
@@ -28,9 +42,18 @@ function Profiles() {
   };
   const withCur = (f: (p: Profile) => void) => () => { const p = cur(); if (p) f(p); };
   const wantScope = () => (state().pendingScope ? setAskScope(true) : void notify("No learned scope pending", { kind: "info" }));
+  const run = async (id: string, otp?: string) => { if ((await store.toggle(id, otp)) === "otp") setOtpFor(id); };
+  const connect = (p: Profile) => {
+    const s = state().status;
+    const other = s && s.state !== "disarmed" && s.profile && s.profile !== p.id ? state().profiles.find((x) => x.id === s.profile) : null;
+    if (other) setSwitchTo(p);
+    else void run(p.id);
+  };
   bindCommands(bindings.profiles, {
     "profiles.nav": move,
-    "profiles.toggle": withCur((p) => void store.toggle(p.id)),
+    "profiles.toggle": withCur(connect),
+    "profiles.quick": (k) => { const p = profiles()[Number(k) - 1]; if (p) { setSelectedId(p.id); connect(p); } },
+    "profiles.filter": () => setFiltering(true),
     "profiles.detail": withCur((p) => { setSelectedId(p.id); setCurrentView("detail"); }),
     "profiles.import": () => setCurrentView("import"),
     "profiles.new": () => { setFormMode("create"); setCurrentView("edit"); },
@@ -38,27 +61,51 @@ function Profiles() {
     "profiles.delete": withCur(() => setAskDelete(true)),
     "profiles.scope": wantScope,
   }, usePane().target);
+  const row = (p: Profile) => {
+    const k = p.killswitch, n = profiles().indexOf(p) + 1;
+    const label = `${n <= 9 ? n : " "} ${isActive(state(), p.id) ? "▶" : " "} ${trunc(`${p.name} (${p.id})`, 24).padEnd(24)} ${(p.type === "openvpn" ? "ovpn" : "wg").padEnd(4)} ${String(p.scope.cidrs.length).padStart(2)} ${k.enabled ? "KS" : "--"} ${k.allow_internet ? "I" : "-"} ${k.block_ipv6 ? "6" : "-"}${p.scope.cidrs.length ? "" : " ⚠"}`;
+    return (
+      <ListRow
+        label={label}
+        selected={p.id === cur()?.id}
+        bold={isActive(state(), p.id)}
+        onClick={() => setSelectedId(p.id)}
+        right={(tone) => (
+          <>
+            <text fg={tone(theme.muted)} wrapMode="none">{trunc(p.tags.join(" "), 16)} </text>
+            <text fg={dot(p)}>●</text>
+          </>
+        )}
+      />
+    );
+  };
   return (
     <>
-      <Header title="Profiles" />
-      <Show when={profiles().length} fallback={<text fg={theme.muted}>No profiles. Press i to import one.</text>}>
-        <For each={profiles()}>
-          {(p, i) => (
-            <ListRow
-              label={`${isActive(state(), p.id) ? "▶" : " "} ${p.name} (${p.id})`}
-              selected={i() === idx()}
-              bold={isActive(state(), p.id)}
-              onClick={() => setSelectedId(p.id)}
-              right={(tone) => (
-                <>
-                  <text fg={tone(theme.muted)} wrapMode="none">{p.tags.join(" ")} </text>
-                  <text fg={dot(p)}>●</text>
-                </>
-              )}
-            />
+      <Header title={filter() ? `Profiles [filter: ${filter()}]` : "Profiles"} />
+      <Show when={profiles().length} fallback={<text fg={theme.muted}>{filter() ? "No profile matches the filter." : "No profiles. Press i to import one."}</text>}>
+        <text fg={theme.muted} wrapMode="none">{"# A NAME (ID)                  TYPE SC KS  I 6"}</text>
+        <For each={groups()}>
+          {(g) => (
+            <>
+              <text fg={theme.muted} wrapMode="none">{`── ${g.tag || "(no tag)"}`}</text>
+              <For each={g.items}>{row}</For>
+            </>
           )}
         </For>
       </Show>
+      <FilterPrompt open={filtering()} value={filter()} onInput={setFilter} onClose={() => setFiltering(false)} onClear={() => { setFilter(""); setFiltering(false); }} />
+      <OtpPrompt
+        open={otpFor() !== null}
+        title={`One-time code for ${otpFor()}`}
+        onCancel={() => setOtpFor(null)}
+        onSubmit={(o) => { const id = otpFor()!; setOtpFor(null); void run(id, o); }}
+      />
+      <Confirm
+        open={switchTo() !== null}
+        message={`Switch from ${state().profiles.find((x) => x.id === state().status?.profile)?.name} to ${switchTo()?.name}?`}
+        onNo={() => setSwitchTo(null)}
+        onYes={() => { const p = switchTo(); setSwitchTo(null); if (p) void run(p.id); }}
+      />
       <Confirm
         open={askDelete()}
         message={`Delete profile ${cur()?.id} and its secrets?`}

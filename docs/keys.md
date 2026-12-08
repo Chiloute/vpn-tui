@@ -10,6 +10,8 @@ Imported VPN profiles with their state. Entry point of the TUI.
 | --- | --- |
 | `↑ ↓ j k` | navigate |
 | `Enter` | up/down |
+| `1 2 3 4 5 6 7 8 9` | connect n-th |
+| `/` | filter |
 | `d` | detail |
 | `s` | accept learned scope |
 | `i` | import |
@@ -21,11 +23,15 @@ Imported VPN profiles with their state. Entry point of the TUI.
 | `!` | panic-off (global) |
 | `L` | logs (global) |
 | `c` | copy LHOST (global) |
+| `C` | copy scope (nmap -iL) (global) |
+| `Y` | copy export LHOST= (global) |
 
-- Navigate, bring the tunnel up or down.
+- Navigate, bring the tunnel up or down (1-9 connect the n-th visible profile; / filters on name, id, tags; profiles are grouped by first tag).
+- A one-time code is asked for static-challenge profiles.
 - Import, create, edit or delete a profile.
 
 > Warning: Deleting a profile asks for confirmation.
+> Warning: Switching from an armed profile asks for confirmation.
 > Warning: Bringing a profile up arms the kill switch.
 
 ## Detail
@@ -42,6 +48,8 @@ Profile detail: routes, DNS, learned scope and connection state.
 | `!` | panic-off (global) |
 | `L` | logs (global) |
 | `c` | copy LHOST (global) |
+| `C` | copy scope (nmap -iL) (global) |
+| `Y` | copy export LHOST= (global) |
 
 - Accept the learned scope to add it to the allowed routes.
 - Edit the profile.
@@ -62,6 +70,8 @@ Daemon event log: connections, reconnections, kill switch.
 | `!` | panic-off (global) |
 | `L` | logs (global) |
 | `c` | copy LHOST (global) |
+| `C` | copy scope (nmap -iL) (global) |
+| `Y` | copy export LHOST= (global) |
 
 - Browse recent events.
 
@@ -81,6 +91,8 @@ Import a profile file (.ovpn or WireGuard) in three steps: path, preview, confir
 | `!` | panic-off (global) |
 | `L` | logs (global) |
 | `c` | copy LHOST (global) |
+| `C` | copy scope (nmap -iL) (global) |
+| `Y` | copy export LHOST= (global) |
 
 - Type the path (~ accepted, Tab completes the name) or browse the list below it: Up/Down pick an entry, Enter opens a directory or reads the file and shows the preview.
 - Adjust the name and the id, then Enter on "Import".
@@ -104,6 +116,8 @@ Form to create an OpenVPN or WireGuard profile (n), or to edit the selected prof
 | `!` | panic-off (global) |
 | `L` | logs (global) |
 | `c` | copy LHOST (global) |
+| `C` | copy scope (nmap -iL) (global) |
+| `Y` | copy export LHOST= (global) |
 
 - Move between fields, Enter on the button to save.
 - Secrets (private key, password, sensitive PEM blocks) are masked and go through the keyring.
@@ -126,6 +140,8 @@ Keys of the current view and how the kill switch works.
 | `!` | panic-off (global) |
 | `L` | logs (global) |
 | `c` | copy LHOST (global) |
+| `C` | copy scope (nmap -iL) (global) |
+| `Y` | copy export LHOST= (global) |
 
 - Read, then close.
 
@@ -142,6 +158,8 @@ Confirmation dialog before a destructive action (delete, scope). Panic-off requi
 | `!` | panic-off (global) |
 | `L` | logs (global) |
 | `c` | copy LHOST (global) |
+| `C` | copy scope (nmap -iL) (global) |
+| `Y` | copy export LHOST= (global) |
 
 - Answer yes or no.
 

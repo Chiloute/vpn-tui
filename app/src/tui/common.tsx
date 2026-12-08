@@ -1,7 +1,8 @@
 import { theme } from "ilovetui";
 import { Modal, Pane, type PaneHandle } from "ilovetui/components";
 import { SectionHeader } from "ilovetui/components/section-header";
-import { createSignal, onMount, type ParentProps } from "solid-js";
+import type { KeyEvent, Renderable } from "@opentui/core";
+import { createEffect, createSignal, onMount, type ParentProps } from "solid-js";
 import type { State } from "../store";
 import { useTui } from "./ctx";
 
@@ -50,6 +51,41 @@ export function Confirm(props: { open: boolean; message: string; onYes: () => vo
     >
       <text>{props.message}</text>
       <text fg={theme.muted}>{`(${key("confirm.yes")}/${key("confirm.no").split(",")[0]})`}</text>
+    </Modal>
+  );
+}
+
+/** Masked one-time code prompt: Enter submits, Esc cancels. The value is never displayed. */
+export function OtpPrompt(props: { open: boolean; title: string; onSubmit: (otp: string) => void; onCancel: () => void }) {
+  let box: Renderable | undefined;
+  const [v, setV] = createSignal("");
+  createEffect(() => props.open && setV(""));
+  return (
+    <Modal open={props.open} onDismiss={props.onCancel} width={60} onOpen={() => queueMicrotask(() => setTimeout(() => box?.focus()))}>
+      <text>{props.title}</text>
+      <box
+        id="mask-otp" ref={(e: Renderable) => (box = e)} focusable height={1}
+        onKeyDown={(k: KeyEvent) => {
+          if (k.ctrl || k.meta) return;
+          if (k.name === "return") { const o = v(); if (o) props.onSubmit(o); }
+          else if (k.name === "backspace") setV(v().slice(0, -1));
+          else if (k.sequence.length === 1 && k.sequence >= " ") setV(v() + k.sequence);
+        }}
+      >
+        <text wrapMode="none">{"•".repeat(Math.min(v().length, 32))}▏</text>
+      </box>
+      <text fg={theme.muted}>Enter to connect, Esc to cancel</text>
+    </Modal>
+  );
+}
+
+/** Live filter prompt: typing filters, Enter keeps the filter, Esc clears it. */
+export function FilterPrompt(props: { open: boolean; value: string; onInput: (s: string) => void; onClose: () => void; onClear: () => void }) {
+  let input: Renderable | undefined;
+  return (
+    <Modal open={props.open} onDismiss={props.onClear} width={50} onOpen={() => queueMicrotask(() => setTimeout(() => input?.focus()))}>
+      <text>Filter (name, id, tags)</text>
+      <input ref={(e: Renderable) => (input = e)} value={props.value} onInput={props.onInput} onSubmit={props.onClose} placeholder="text" />
     </Modal>
   );
 }

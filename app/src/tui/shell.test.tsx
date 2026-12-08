@@ -95,10 +95,12 @@ for (const size of sizes) {
     expect(frame()).toContain("B (b)");
     expect(frame()).toContain("▶ A (a)");
     await press("enter");
-    expect(s.toggle).toHaveBeenLastCalledWith("a");
+    expect(s.toggle).toHaveBeenLastCalledWith("a", undefined);
     await press("j");
     await press("enter");
-    expect(s.toggle).toHaveBeenLastCalledWith("b");
+    expect(frame()).toContain("Switch from A to B?");
+    await press("y");
+    expect(s.toggle).toHaveBeenLastCalledWith("b", undefined);
     await press("k");
     await press("d");
     expect(currentView()).toBe("detail");
@@ -225,4 +227,79 @@ test("spinner: label while busy", async () => {
   s.set({ busy: null, status: status({ state: "reconnecting", reconnect: { attempt: 2, max: 5 } }) });
   await frames();
   expect(frame()).toContain("Reconnecting 2/5…");
+});
+
+const three = () => [prof("a", { tags: ["htb", "x"] }), prof("b", { tags: [] }), prof("c", { tags: ["corp"], scope: { cidrs: [], exclude: [], learned: [] }, type: "openvpn" })];
+
+test("table row, grouping by first tag (untagged last), no-scope warning", async () => {
+  await mount(fakeStore({ profiles: three(), status: status() }), { width: 80, height: 24 });
+  const f = frame();
+  expect(f).toContain("▶ A (a)");
+  expect(f).toContain("ovpn");
+  expect(f.indexOf("── corp")).toBeLessThan(f.indexOf("── htb"));
+  expect(f.indexOf("── htb")).toBeLessThan(f.indexOf("── (no tag)"));
+  expect(f).toMatch(/C \(c\).*⚠/);
+  expect(f).toContain("KS I 6");
+});
+
+test("1-9 connects the n-th visible profile (group order), confirm only when another is armed", async () => {
+  const s = fakeStore({ profiles: three() });
+  await mount(s);
+  await press("1"); // corp group first: c
+  expect(s.toggle).toHaveBeenLastCalledWith("c", undefined);
+  await press("9");
+  expect(s.toggle).toHaveBeenCalledTimes(1);
+  s.set({ status: status({ profile: "c" }) });
+  await frames();
+  await press("2");
+  expect(frame()).toContain("Switch from C to A?");
+  await press("n");
+  expect(s.toggle).toHaveBeenCalledTimes(1);
+  await press("2");
+  await press("y");
+  expect(s.toggle).toHaveBeenLastCalledWith("a", undefined);
+});
+
+test("/ filters on name, id, tags; Esc clears", async () => {
+  await mount(fakeStore({ profiles: three() }));
+  await press("/");
+  await type("corp");
+  await press("enter");
+  expect(frame()).toContain("C (c)");
+  expect(frame()).not.toContain("A (a)");
+  await press("/");
+  await press("escape");
+  expect(frame()).toContain("A (a)");
+  expect(frame()).toContain("B (b)");
+});
+
+test("C copies the active scope, Y the export line", async () => {
+  const s = fakeStore({ profiles: [prof("a", { scope: { cidrs: ["10.0.0.0/8", "172.16.0.0/12"], exclude: [], learned: [] } })], status: status() }, { ...emptyBanner, lhost: "10.10.14.2" });
+  await mount(s);
+  const spy = spyOn(t!.renderer, "copyToClipboardOSC52").mockReturnValue(true);
+  t!.mockInput.pressKey("c", { shift: true }); await frames();
+  expect(spy).toHaveBeenLastCalledWith("10.0.0.0/8\n172.16.0.0/12");
+  t!.mockInput.pressKey("y", { shift: true }); await frames();
+  expect(spy).toHaveBeenLastCalledWith("export LHOST=10.10.14.2");
+  expect(notifications().some((n) => n.kind === "success")).toBe(true);
+  spy.mockReturnValue(false);
+  t!.mockInput.pressKey("y", { shift: true }); await frames();
+  expect(notifications().some((n) => n.kind === "error")).toBe(true);
+});
+
+test("OTP: modal after an OTP-required answer, retry with the code, Esc cancels", async () => {
+  const s = fakeStore({ profiles: [prof("a")] });
+  s.toggle.mockImplementationOnce(async () => "otp" as never);
+  await mount(s);
+  await press("enter");
+  expect(frame()).toContain("One-time code for a");
+  await type("123456");
+  expect(frame()).not.toContain("123456");
+  await press("enter");
+  expect(s.toggle).toHaveBeenLastCalledWith("a", "123456");
+  s.toggle.mockImplementationOnce(async () => "otp" as never);
+  await press("enter");
+  await press("escape");
+  expect(frame()).not.toContain("One-time code");
+  expect(s.toggle).toHaveBeenCalledTimes(3);
 });

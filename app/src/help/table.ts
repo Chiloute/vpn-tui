@@ -24,11 +24,13 @@ export const views = {
     id: "profiles",
     title: "Profiles",
     role: "Imported VPN profiles with their state. Entry point of the TUI.",
-    actions: ["Navigate, bring the tunnel up or down.", "Import, create, edit or delete a profile."],
-    warnings: ["Deleting a profile asks for confirmation.", "Bringing a profile up arms the kill switch."],
+    actions: ["Navigate, bring the tunnel up or down (1-9 connect the n-th visible profile; / filters on name, id, tags; profiles are grouped by first tag).", "A one-time code is asked for static-challenge profiles.", "Import, create, edit or delete a profile."],
+    warnings: ["Deleting a profile asks for confirmation.", "Switching from an armed profile asks for confirmation.", "Bringing a profile up arms the kill switch."],
     commands: [
       nav("profiles"),
       { name: "profiles.toggle", desc: "up/down", defaultKey: "return", shortHelp: true },
+      { name: "profiles.quick", desc: "connect n-th", defaultKey: "1,2,3,4,5,6,7,8,9" },
+      { name: "profiles.filter", desc: "filter", defaultKey: "/", shortHelp: true },
       { name: "profiles.detail", desc: "detail", defaultKey: "d", shortHelp: true },
       { name: "profiles.scope", desc: "accept learned scope", defaultKey: "s" },
       { name: "profiles.import", desc: "import", defaultKey: "i", shortHelp: true },
@@ -135,6 +137,8 @@ export const globalCommands: Cmd[] = [
   { name: "global.panic", desc: "panic-off", defaultKey: "!" },
   { name: "global.logs", desc: "logs", defaultKey: "shift+l" },
   { name: "global.copyLhost", desc: "copy LHOST", defaultKey: "c" },
+  { name: "global.copyScope", desc: "copy scope (nmap -iL)", defaultKey: "shift+c" },
+  { name: "global.copyExport", desc: "copy export LHOST=", defaultKey: "shift+y" },
 ];
 
 export const killswitch = {
