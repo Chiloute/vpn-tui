@@ -6,7 +6,7 @@ import { parse } from "yaml";
 import { theme } from "ilovetui";
 import { dismiss, notifications } from "ilovetui/context";
 import { resolveBindings } from "../help";
-import type { Profile, Status } from "../store";
+import { bannerModel, type Profile, type Status } from "../store";
 import { currentView, setCurrentView } from "./shell";
 import { Shell } from "./shell";
 import { fakeStore, emptyBanner } from "./fake-store";
@@ -105,6 +105,31 @@ for (const size of sizes) {
     expect(frame()).toContain("Kill switch");
     await press("escape");
     expect(currentView()).toBe("profiles");
+  });
+
+  test(`detail shows full profile ${tag}`, async () => {
+    const full = prof("a", {
+      remote: "vpn.example.com 1194",
+      scope: { cidrs: ["10.0.0.0/8"], exclude: [], learned: [], forbidden: ["10.0.0.9"] },
+      killswitch: { enabled: true, allow_internet: false, block_ipv6: true, require_scope: true, nat: true },
+      engagement: { not_before: "2026-01-01T00:00:00Z", not_after: "2026-02-01T00:00:00Z", record_egress: true },
+      dns: { servers: ["1.1.1.1"], force: true, domains: ["corp.local"] },
+      hosts: { dc01: "10.0.0.5" },
+    });
+    await mount(fakeStore({ profiles: [full], status: status() }), { width: 140, height: 40 });
+    await press("d");
+    const f = frame();
+    for (const w of ["vpn.example.com 1194", "10.0.0.9", "Require scope", "NAT", "Engagement", "corp.local", "dc01 → 10.0.0.5"]) expect(f).toContain(w);
+  });
+
+  test(`banner keeps route leak visible ${tag}`, async () => {
+    const st = status({ route_leaks: ["10.10.0.0/16 via wlan0"], lhost6: "2001:db8:1234:5678:9abc:def0:1234:5678" });
+    const ps = [prof("a")];
+    const narrow = await mount(fakeStore({ profiles: ps, status: st }, bannerModel(st, ps, null)), { width: 80, height: 30 });
+    for (const w of ["KILLSWITCH", "LHOST", "ROUTE LEAK 1"]) expect(narrow.captureCharFrame()).toContain(w);
+    t!.renderer.destroy();
+    await mount(fakeStore({ profiles: ps, status: st }, bannerModel(st, ps, null)), { width: 140, height: 30 });
+    expect(frame()).toContain("LHOST6");
   });
 
   test(`x: confirmation and cancel ${tag}`, async () => {

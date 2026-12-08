@@ -11,6 +11,10 @@ export function Banner() {
   const { state, banner } = useTui();
   const b = banner;
   const color = () => ({ ok: theme.success, warn: theme.warning, danger: theme.error, neutral: theme.muted })[b().tone];
+  const badgeColor = () => {
+    const c = b().profileColor;
+    return (c && (theme as unknown as Record<string, string>)[c.toLowerCase()]) || color();
+  };
   const ksColor = () => (b().killswitch ? theme.success : b().tone === "neutral" ? theme.muted : theme.error);
   const scope = () => {
     const c = b().scope.cidrs;
@@ -29,10 +33,15 @@ export function Banner() {
           </box>
         }
       >
-        <box flexShrink={0}><Badge label={b().label} color={color()} /></box>
+        <box flexShrink={0}><Badge label={b().label} color={badgeColor()} /></box>
       </Show>
       <text fg={ksColor()} attributes={TextAttributes.BOLD} wrapMode="none" flexShrink={0}>{`KILLSWITCH ${b().killswitch ? "ON" : "OFF"}`}</text>
       <text fg={theme.text} wrapMode="none" flexShrink={0}>{`LHOST ${b().lhost ?? "-"}`}</text>
+      <Show when={b().leaks?.length}>
+        <text fg={theme.error} attributes={TextAttributes.BOLD} wrapMode="none" flexShrink={0}>{`⚠ ROUTE LEAK ${b().leaks!.length}`}</text>
+      </Show>
+      <Show when={b().lhost6}>{(l) => <text fg={theme.text} wrapMode="none" flexShrink={0}>{`LHOST6 ${l()}`}</text>}</Show>
+      <Show when={b().engagement?.label}>{(l) => <Badge label={l()} color={l() === "expiré" ? theme.error : theme.warning} />}</Show>
       <Show when={b().scope.warning} fallback={<Show when={scope()}><text fg={theme.text} wrapMode="none" flexShrink={0}>{`scope ${scope()}`}</text></Show>}>
         <text fg={theme.warning} wrapMode="none" flexShrink={0}>⚠ no scope</text>
       </Show>

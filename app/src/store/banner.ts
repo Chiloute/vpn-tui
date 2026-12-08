@@ -38,7 +38,23 @@ export type Banner = {
   scope: { cidrs: string[]; warning: string | null };
   uptime: string | null; // HH:MM:SS
   rate: { rx: number; tx: number } | null; // bytes/s
+  // optional only so fixtures outside the banner scope still typecheck; bannerModel always sets them
+  profileColor?: string | null;
+  leaks?: string[];
+  lhost6?: string | null;
+  engagement?: { label: string | null };
 };
+
+/** Mission label from the engagement window; null when none. Days if >=24h left, else hours, else minutes. */
+function engagementLabel(e: { not_before: string; not_after: string } | null | undefined, now: number): string | null {
+  const a = e ? Date.parse(e.not_before) : NaN;
+  const z = e ? Date.parse(e.not_after) : NaN;
+  const dur = (ms: number) => (ms >= 3600e3 ? `${Math.floor(ms / 3600e3)}h` : `${Math.max(1, Math.floor(ms / 60e3))}min`);
+  if (now < a) return `commence dans ${dur(a - now)}`;
+  if (now >= z) return "expiré";
+  if (Number.isNaN(z)) return null;
+  return z - now >= 86400e3 ? `J-${Math.floor((z - now) / 86400e3)}` : `expire dans ${dur(z - now)}`;
+}
 
 const p2 = (n: number) => String(n).padStart(2, "0");
 
@@ -51,7 +67,7 @@ export function bannerModel(
 ): Banner {
   const now = ctx.now ?? Date.now();
   if (!s) {
-    return { label: "○ DISCONNECTED", tone: "neutral", killswitch: false, lhost: null, scope: { cidrs: [], warning: null }, uptime: null, rate: null };
+    return { label: "○ DISCONNECTED", tone: "neutral", killswitch: false, lhost: null, scope: { cidrs: [], warning: null }, uptime: null, rate: null, profileColor: null, leaks: [], lhost6: null, engagement: { label: null } };
   }
   let label = "○ DISCONNECTED";
   let tone: Banner["tone"] = "neutral";
@@ -82,5 +98,7 @@ export function bannerModel(
     const dt = (now - pv.at) / 1000;
     rate = { rx: (s.rx_bytes - pv.rx) / dt, tx: (s.tx_bytes - pv.tx) / dt };
   }
-  return { label, tone, killswitch: s.killswitch, lhost: s.lhost, scope: { cidrs, warning }, uptime, rate };
+  const profileColor = s.state === "disarmed" ? null : (prof?.color ?? null);
+  const engagement = { label: engagementLabel(s.engagement ?? prof?.engagement, now) };
+  return { label, tone, killswitch: s.killswitch, lhost: s.lhost, scope: { cidrs, warning }, uptime, rate, profileColor, leaks: s.route_leaks ?? [], lhost6: s.lhost6 ?? null, engagement };
 }

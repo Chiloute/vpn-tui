@@ -81,7 +81,7 @@ function Detail() {
   const p = () => state().profiles.find((x) => x.id === selectedId());
   const pending = () => (state().pendingScope?.profile === p()?.id ? state().pendingScope : null);
   const list = (a: string[] | undefined) => (a?.length ? a.join(", ") : "none");
-  const extra = (k: string) => (p() as unknown as Record<string, unknown> | undefined)?.[k] as string | undefined;
+  const date = (s: string) => new Date(s).toLocaleString();
   const manual = () => p()?.scope.cidrs.filter((c) => !p()!.scope.learned.includes(c));
   bindCommands(bindings.detail, {
     "detail.scope": () => (pending() ? setAskScope(true) : void notify("No learned scope pending", { kind: "info" })),
@@ -95,13 +95,19 @@ function Detail() {
         {(pr) => (
           <>
             <KeyValue label="Type" value={pr().type} />
-            <Show when={extra("endpoint") ?? extra("remote")}>{(e) => <KeyValue label="Endpoint" value={e()} />}</Show>
+            <KeyValue label="Remote" value={pr().remote ?? "none"} />
             <KeyValue label="Tags" value={list(pr().tags)} />
             <KeyValue label="Scope (manual)" value={list(manual())} />
             <KeyValue label="Scope (learned)" value={list(pr().scope.learned)} />
             <KeyValue label="Exclusions" value={list(pr().scope.exclude)} />
             <KeyValue label="Kill switch" value={pr().killswitch.enabled ? `enabled · internet ${pr().killswitch.allow_internet ? "allowed" : "blocked"} · IPv6 ${pr().killswitch.block_ipv6 ? "blocked" : "allowed"}` : "disabled (scope unprotected)"} />
+            <KeyValue label="Forbidden" value={list(pr().scope.forbidden)} />
+            <KeyValue label="NAT" value={pr().killswitch.nat ? "yes" : "no"} />
+            <KeyValue label="Require scope" value={pr().killswitch.require_scope ? "yes" : "no"} />
+            <KeyValue label="Engagement" value={pr().engagement ? `${date(pr().engagement!.not_before)} → ${date(pr().engagement!.not_after)}${pr().engagement!.record_egress ? " · egress recorded" : ""}` : "none"} />
             <KeyValue label="DNS" value={`${list(pr().dns.servers)}${pr().dns.force ? " (forced)" : ""}`} />
+            <KeyValue label="DNS domains" value={list(pr().dns.domains)} />
+            <KeyValue label="Hosts" value={Object.entries(pr().hosts ?? {}).map(([n, ip]) => `${n} → ${ip}`).join(", ") || "none"} />
           </>
         )}
       </Show>

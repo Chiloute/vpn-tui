@@ -248,3 +248,21 @@ test("bannerModel: all states", () => {
   const dis = bannerModel(status(), ps, null);
   expect([dis.label, dis.tone, dis.uptime, dis.rate]).toEqual(["○ DISCONNECTED", "neutral", null, null]);
 });
+
+test("bannerModel: color, leaks, lhost6, mission labels", () => {
+  const now = Date.parse("2026-01-10T00:00:00Z");
+  const win = (a: number, z: number) => ({ not_before: new Date(now + a).toISOString(), not_after: new Date(now + z).toISOString() });
+  const H = 3600e3;
+  const ps = [profile("a", { color: "base08" })];
+  const m = (o: Partial<Status>) => bannerModel(status({ state: "armed", profile: "a", ...o }), ps, null, { now });
+  const x = m({ lhost6: "fd00::2", route_leaks: ["1.1.1.1", "8.8.8.8"] });
+  expect([x.profileColor, x.leaks, x.lhost6]).toEqual(["base08", ["1.1.1.1", "8.8.8.8"], "fd00::2"]);
+  expect(bannerModel(status(), ps, null, { now }).profileColor).toBeNull();
+  expect(m({}).leaks).toEqual([]);
+  expect(m({}).engagement?.label).toBeNull();
+  const lbl = (a: number, z: number) => m({ engagement: win(a, z) }).engagement?.label;
+  expect(lbl(-H, 3 * 24 * H + 5 * H)).toBe("J-3");
+  expect(lbl(-H, 5 * H)).toBe("expire dans 5h");
+  expect(lbl(-3 * H, -H)).toBe("expiré");
+  expect(lbl(2 * H, 9 * H)).toBe("commence dans 2h");
+});
