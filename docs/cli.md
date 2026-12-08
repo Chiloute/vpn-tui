@@ -17,6 +17,10 @@ vpn-tui lhost [-6]
 vpn-tui logs [--since 24h|7d|30m|RFC3339_DATE] [--json]
 vpn-tui verify [--json]
 vpn-tui report [--since 24h|7d|RFC3339_DATE] [--profile ID] [--md|--csv|--json]
+vpn-tui evidence list [profile] [--json] [--dir DIR]
+vpn-tui evidence verify <profile>/<session>|<path> [--journal FILE] [--dir DIR]
+vpn-tui evidence verify-archive <file.tar>
+vpn-tui evidence export <profile> [--since D] -o FILE.tar [--dir DIR]
 vpn-tui panic-off [--yes]
 vpn-tui exec [--root] [--] <cmd> [args...]
 vpn-tui scope add|rm|set <id> <cidr...> [-f FILE|-]
@@ -192,6 +196,17 @@ Limits:
 - A session opened before `--since` is not reported (its `up` event is not read).
 - A session interrupted by a daemon restart (no `down`/`lock` event) stays `ongoing`.
 - CSV: text cells starting with `=`, `+`, `-`, `@`, TAB or CR are prefixed with `'` (spreadsheet formula injection); numeric columns are untouched. Quoting follows RFC 4180.
+
+### `evidence`
+
+Works on the sealed captures (`*.age` + `manifest.jsonl`, layout `<root>/<profile>/<session>/`). The root is `--dir`, else `$VPN_TUI_EVIDENCE_DIR`, else `/var/lib/vpn-tui/evidence`. The tree is read directly from disk (group `vpn-tui` has read access); only the journal events use the socket. Nothing is decrypted. `..` and symbolic links are refused everywhere (root, profile and session directories, files).
+
+- `evidence list [profile] [--json]`: per session, profile, start/end (from the manifest), files per kind, total bytes, state (`stopped` or `running`, `+recovered` when a recovered file exists).
+- `evidence verify <profile>/<session>|<path>`: recomputes the sha256 of each `.age` and compares it with `sha256_sealed`; reports MISSING, EXTRA and MODIFIED files. It also reads the journal file directly (`--journal FILE`, else `$VPN_TUI_JOURNAL`, else `/var/cache/vpn-tui/events.jsonl`), checks its hash chain (each `prev` = sha256 of the previous raw line; the first line carries 64 zeros, a `journal_rotated` line included) and that each sealed file has a matching `evidence` event. Files recovered after a crash (`recovered` manifest entries) need no journal event. If the default journal is unreadable (EACCES/ENOENT), the `logs` RPC is used with a warning (no `prev`, 1000 events max, chain not checked); an explicit `--journal` that cannot be read is an error. A broken chain exits 4. A path must start with `/` or `./`. Exit codes: 0 consistent, 1 usage/read error, 3 daemon unreachable (journal not checked; the disk check still prints), 4 divergence.
+- `evidence verify-archive <file.tar>`: checks an exported archive on its own (no daemon, no `--dir`): every entry against `SHA256SUMS`, each `.age` against its manifest `sha256_sealed` and against a journal `evidence` event (recovered files excepted), each line of `journal.jsonl` against `journal.chain` (hash, and `prev` equal to the previous chain hash), and that the chain starts at journal line 1. Lines of other profiles are not in the archive, only their hash. Exit 0 consistent, 4 divergence, 1 unreadable. An RPC-fallback export has an empty `journal.chain`: the chain check is skipped with a warning.
+- `evidence export <profile> [--since D] -o FILE.tar`: ustar archive with the sessions (`<profile>/<session>/*.age` and `manifest.jsonl`), `journal.jsonl` (raw journal lines of the profile since the first session or `--since`, `prev` preserved, plus the `journal_rotated` anchors; RPC fallback as above), `journal.chain` (one `<lineno> <sha256 of the raw line> <included 0|1>` line per journal line up to the last exported one, a chain proof that leaks nothing of the other profiles), `README.txt` (decrypt with `age -d -i ~/.ssh/id_ed25519 file.age > file.pcap`, check with `sha256sum -c SHA256SUMS`, compare `sha256_plain`, open with `wireshark` / `tcpdump -r`) and `SHA256SUMS`. The output is created `0600` and never overwritten (exit 1 if it exists). Files are streamed in 1 MiB chunks; a partial output is deleted on error. Paths longer than 100 bytes use the ustar prefix (100 + 155 bytes max).
+
+Limits of the proof: the chain is unsigned and has no external anchor. It detects accidental or naive tampering (an edited, removed or inserted line, a modified `.age`, an archive altered after export). It does NOT stop a root attacker who rewrites the journal, the manifests, the evidence tree, `SHA256SUMS` and `journal.chain` consistently. Its strength comes from handing over regularly: export and send `SHA256SUMS` (or the archive) to the client during the engagement, for example daily or weekly, because anything handed over cannot be rewritten afterwards. Journal rotation re-chains the lines, so earlier hand-overs are the only fixed point.
 
 ### `panic-off`
 

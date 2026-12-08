@@ -5,7 +5,7 @@ _vpn_tui_ids() {
 
 _vpn_tui() {
   local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} cmd=${COMP_WORDS[1]}
-  local cmds="status import list up down lhost env logs verify report panic-off exec scope forbid hosts edit rm notify"
+  local cmds="status import list up down lhost env logs verify report evidence panic-off exec scope forbid hosts edit rm notify"
   if ((COMP_CWORD == 1)); then
     COMPREPLY=($(compgen -W "$cmds --help --version" -- "$cur"))
     return
@@ -23,6 +23,9 @@ _vpn_tui() {
     logs) COMPREPLY=($(compgen -W "--since --json" -- "$cur")) ;;
     verify) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
     report) COMPREPLY=($(compgen -W "--since --profile --md --csv --json" -- "$cur")) ;;
+    evidence)
+      if ((COMP_CWORD == 2)); then COMPREPLY=($(compgen -W "list verify verify-archive export" -- "$cur"))
+      else COMPREPLY=($(compgen -f -W "--dir --json --journal --since -o --output" -- "$cur")); fi ;;
     panic-off) COMPREPLY=($(compgen -W "--yes" -- "$cur")) ;;
     exec) ((COMP_CWORD == 2)) && COMPREPLY=($(compgen -W "--root" -c -- "$cur")) || COMPREPLY=($(compgen -c -f -- "$cur")) ;;
     up) [[ $cur == -* ]] && COMPREPLY=($(compgen -W "--otp" -- "$cur")) || COMPREPLY=($(compgen -W "$(_vpn_tui_ids)" -- "$cur")) ;;

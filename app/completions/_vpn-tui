@@ -6,7 +6,7 @@ _vpn_tui_ids() {
 }
 _vpn_tui() {
   local -a cmds
-  cmds=(status import list up down lhost env logs verify report panic-off exec scope forbid hosts edit rm notify)
+  cmds=(status import list up down lhost env logs verify report evidence panic-off exec scope forbid hosts edit rm notify)
   if ((CURRENT == 2)); then _describe -t commands command cmds; return; fi
   case $words[2] in
     status) _arguments '--json' '--format=' '--waybar' '--watch' ;;
@@ -17,6 +17,7 @@ _vpn_tui() {
     logs) _arguments '--since=' '--json' ;;
     verify) _arguments '--json' ;;
     report) _arguments '--since=' '--profile=:profile:_vpn_tui_ids' '(--csv --json)--md' '(--md --json)--csv' '(--md --csv)--json' ;;
+    evidence) _arguments '1:op:(list verify verify-archive export)' '--dir=:dir:_files -/' '--json' '--journal=:file:_files' '--since=' '(-o --output)'{-o,--output}'=:file:_files' ;;
     panic-off) _arguments '--yes' ;;
     exec) _arguments '(--root)--root' '*::command:_normal' ;;
     rm) _arguments '--yes' '1:profile:_vpn_tui_ids' ;;

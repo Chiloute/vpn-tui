@@ -8,6 +8,7 @@ import { deleteSecrets, loadSecrets, storeSecrets } from "../keyring";
 import { writeLhost } from "../lhost";
 import { notifyCmd } from "../notify";
 import { version } from "../version";
+import { evidenceCmd } from "./evidence";
 import { cidrTokens, fmtCidr, parseCidr, scopeWarning, type Cidr } from "../lib/cidr";
 
 const USAGE = `Usage: vpn-tui status [--json | --format TEMPLATE | --waybar] [--watch]
@@ -20,6 +21,10 @@ const USAGE = `Usage: vpn-tui status [--json | --format TEMPLATE | --waybar] [--
         vpn-tui logs [--since 24h|7d|30m|DATE_RFC3339] [--json]
         vpn-tui verify [--json]
         vpn-tui report [--since 24h|7d|RFC3339] [--profile ID] [--md|--csv|--json]
+        vpn-tui evidence list [profile] [--json] [--dir DIR]
+        vpn-tui evidence verify <profile>/<session>|<path> [--journal FILE] [--dir DIR]
+        vpn-tui evidence verify-archive <file.tar>
+        vpn-tui evidence export <profile> [--since D] -o FILE.tar [--dir DIR]
         vpn-tui panic-off [--yes]
         vpn-tui exec [--root] [--] <cmd> [args...]   (run a command in a namespace whose only way out is the tunnel)
         vpn-tui scope add|rm|set <id> <cidr...> [-f FILE|-]
@@ -94,7 +99,7 @@ export type IO = {
 const UNIT_MS = { m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
 
 /** Duration (30m, 24h, 7d) or RFC 3339 date -> RFC 3339; null if invalid. */
-function parseSince(v: string, now = Date.now()): string | null {
+export function parseSince(v: string, now = Date.now()): string | null {
   const m = /^(\d+)([mhd])$/.exec(v);
   if (m) return new Date(now - Number(m[1]) * UNIT_MS[m[2] as keyof typeof UNIT_MS]).toISOString();
   if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/i.test(v)) return null;
@@ -102,7 +107,7 @@ function parseSince(v: string, now = Date.now()): string | null {
   return Number.isNaN(t) ? null : new Date(t).toISOString();
 }
 
-type Ev = { time: string; profile: string | null; state: string; kind: string; detail: string };
+export type Ev = { time: string; profile: string | null; state: string; kind: string; detail: string };
 
 const pad = (n: number) => String(n).padStart(2, "0");
 function formatEvent(e: Ev): string {
@@ -341,7 +346,7 @@ async function execCmd(args: string[], io: IO, socket?: string): Promise<number>
   }
 }
 
-function rpcFailure(e: unknown, io: IO): number {
+export function rpcFailure(e: unknown, io: IO): number {
   if (e instanceof RpcError) {
     io.err(e.code === -32001 ? `Access denied by the daemon: ${e.message}` : `Daemon error (${e.code}): ${e.message}`);
   } else if (e instanceof TransportError) {
@@ -689,6 +694,9 @@ export async function main(argv: string[], io: IO, socket?: string): Promise<num
         md: { type: "boolean" },
         csv: { type: "boolean" },
         yes: { type: "boolean" },
+        dir: { type: "string" },
+        journal: { type: "string" },
+        output: { type: "string", short: "o" },
         file: { type: "string", short: "f" },
         tag: { type: "string", multiple: true },
         color: { type: "string" },
@@ -768,6 +776,7 @@ export async function main(argv: string[], io: IO, socket?: string): Promise<num
     }
     return reportCmd(values.since ?? "24h", values.profile, values.json ? "json" : values.csv ? "csv" : "md", io, socket);
   }
+  if (cmd === "evidence") return evidenceCmd(rest, values, io, socket);
   if (cmd === "panic-off" && rest.length === 0) return panicOffCmd(!!values.yes, io, socket);
   if (cmd === "lhost" && rest.length === 0) {
     try {

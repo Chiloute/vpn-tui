@@ -797,3 +797,230 @@ test("exec: no DNS -> warning, still runs", async () => {
   expect(r.code).toBe(7);
   expect(r.err).toContain("names will not resolve");
 });
+
+// ---- evidence ----
+import { createHash } from "node:crypto";
+import { statSync, symlinkSync } from "node:fs";
+
+const sh = (b: string) => createHash("sha256").update(b).digest("hex");
+function chain(evs: object[], first = "0".repeat(64)): string[] {
+  let prev = first;
+  return evs.map((e) => {
+    const l = JSON.stringify({ ...e, prev });
+    prev = sh(l);
+    return l;
+  });
+}
+function fixture() {
+  const root = join(dir, "ev");
+  const s = join(root, "thm", "20261208T100000Z");
+  mkdirSync(s, { recursive: true });
+  const files = { "scope-1.pcap.age": "AAA", "blocked-1.pcap.age": "BBB" };
+  const lines = [];
+  for (const [f, c] of Object.entries(files)) {
+    writeFileSync(join(s, f), c);
+    lines.push({ event: "sealed", file: f, kind: f.startsWith("scope") ? "scope" : "blocked", sha256_sealed: sh(c), bytes: c.length, start: "2026-12-08T10:00:00Z" });
+  }
+  lines.push({ event: "stopped", end: "2026-12-08T11:00:00Z" });
+  writeFileSync(join(s, "manifest.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const journal = chain(Object.entries(files).map(([f, c]) => ({ time: "2026-12-08T10:30:00Z", profile: "thm", state: "armed", kind: "evidence", detail: `file=${f} kind=x sha256_plain=00 sha256_sealed=${sh(c)} bytes=3` })));
+  const jp = join(dir, "j.jsonl");
+  writeFileSync(jp, journal.join("\n"));
+  return { root, s, jp, journal };
+}
+test("evidence list", async () => {
+  const { root } = fixture();
+  const r = await run(["evidence", "list", "--dir", root]);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain("thm");
+  expect(r.out).toContain("scope=1 blocked=1");
+  expect(r.out).toContain("stopped");
+  const j = JSON.parse((await run(["evidence", "list", "--json", "--dir", root])).out);
+  expect(j[0]).toMatchObject({ profile: "thm", bytes: 6, state: "stopped" });
+});
+
+test("evidence verify: ok, modified, missing, extra, journal mismatch", async () => {
+  const { root, s, jp } = fixture();
+  const v = (...a: string[]) => run(["evidence", "verify", "--dir", root, "--journal", jp, ...a]);
+  expect((await v("thm/20261208T100000Z")).code).toBe(0);
+  expect((await v("thm/../x")).code).toBe(1);
+  writeFileSync(join(s, "scope-1.pcap.age"), "XXX");
+  let r = await v("thm/20261208T100000Z");
+  expect(r.code).toBe(4);
+  expect(r.out).toContain("MODIFIED  scope-1.pcap.age");
+  writeFileSync(join(s, "scope-1.pcap.age"), "AAA");
+  rmSync(join(s, "blocked-1.pcap.age"));
+  writeFileSync(join(s, "extra.age"), "E");
+  r = await v(s.startsWith("/") ? s : "./" + s);
+  expect(r.code).toBe(4);
+  expect(r.out).toContain("MISSING   blocked-1.pcap.age");
+  expect(r.out).toContain("EXTRA     extra.age");
+  rmSync(join(s, "extra.age"));
+  writeFileSync(join(s, "blocked-1.pcap.age"), "BBB");
+  writeFileSync(jp, "");
+  expect((await v("thm/20261208T100000Z")).out).toContain("NO EVENT");
+});
+
+test("evidence verify: journal over RPC, refuses symlinks", async () => {
+  process.env.VPN_TUI_JOURNAL = join(dir, "absent.jsonl");
+  const { root, s, journal } = fixture();
+  await serve(() => ({ jsonrpc: "2.0", id: 1, result: { events: journal.map((l) => { const { prev, ...e } = JSON.parse(l); return e; }) } }));
+  expect((await run(["evidence", "verify", "--dir", root, "thm/20261208T100000Z"])).code).toBe(0);
+  symlinkSync("/etc/passwd", join(s, "evil.age"));
+  expect((await run(["evidence", "verify", "--dir", root, "--journal", join(dir, "j.jsonl"), "thm/20261208T100000Z"])).code).toBe(1);
+});
+
+test("evidence export: tar content, SHA256SUMS, no overwrite", async () => {
+  const { root, journal } = fixture();
+  process.env.VPN_TUI_JOURNAL = join(dir, "absent.jsonl");
+  await serve((req) => ({ jsonrpc: "2.0", id: req.id, result: { events: journal.map((l) => { const { prev, ...e } = JSON.parse(l); return e; }) } }));
+  const out = join(dir, "o.tar");
+  const r = await run(["evidence", "export", "thm", "--dir", root, "-o", out]);
+  expect(r.code).toBe(0);
+  expect(statSync(out).mode & 0o777).toBe(0o600);
+  const buf = readFileSync(out);
+  const got: Record<string, string> = {};
+  for (let o = 0; buf[o] !== 0; ) {
+    const name = buf.subarray(o, o + 100).toString().replace(/\0.*/, "");
+    const size = parseInt(buf.subarray(o + 124, o + 135).toString(), 8);
+    got[name] = buf.subarray(o + 512, o + 512 + size).toString();
+    o += 512 + Math.ceil(size / 512) * 512;
+  }
+  expect(Object.keys(got).sort()).toEqual(["README.txt", "SHA256SUMS", "journal.chain", "journal.jsonl", "thm/20261208T100000Z/blocked-1.pcap.age", "thm/20261208T100000Z/manifest.jsonl", "thm/20261208T100000Z/scope-1.pcap.age"]);
+  expect(got["thm/20261208T100000Z/scope-1.pcap.age"]).toBe("AAA");
+  expect(got["README.txt"]).toContain("age -d -i ~/.ssh/id_ed25519");
+  expect(got["README.txt"]).toContain("unsigned");
+  expect(got["README.txt"]).toContain("not a root attacker");
+  for (const l of got["SHA256SUMS"]!.trim().split("\n")) {
+    const [h, n] = l.split("  ");
+    expect(sh(got[n!]!)).toBe(h!);
+  }
+  expect(got["journal.jsonl"]!.trim().split("\n")).toHaveLength(2);
+  expect((await run(["evidence", "export", "thm", "--dir", root, "-o", out])).code).toBe(1);
+});
+
+afterEach(() => {
+  delete process.env.VPN_TUI_JOURNAL;
+});
+
+test("evidence verify: broken chain, rotation anchor, recovered", async () => {
+  const { root, s, jp } = fixture();
+  const v = (j: string) => run(["evidence", "verify", "--dir", root, "--journal", j, "thm/20261208T100000Z"]);
+  const lines = readFileSync(jp, "utf8").split("\n");
+  const bad = join(dir, "bad.jsonl");
+  writeFileSync(bad, [lines[0]!.replace("armed", "locked"), lines[1]!].join("\n"));
+  const r = await v(bad);
+  expect(r.code).toBe(4);
+  expect(r.out).toContain("chain broken at line 2");
+  // journal starting with a rotation anchor then re-chained lines
+  const rot = chain([{ time: "2026-12-08T09:00:00Z", profile: null, state: "", kind: "journal_rotated", detail: "last removed line sha256 abc" }]);
+  const evs = lines.map((l) => { const { prev, ...e } = JSON.parse(l); return e; });
+  const j2 = join(dir, "rot.jsonl");
+  writeFileSync(j2, chain(evs, sh(rot[0]!)).length ? [rot[0], ...chain(evs, sh(rot[0]!))].join("\n") : "");
+  expect((await v(j2)).code).toBe(0);
+  // a recovered file needs no journal event
+  const m = join(s, "manifest.jsonl");
+  writeFileSync(m, readFileSync(m, "utf8").replace('"event":"sealed","file":"scope-1', '"event":"recovered","file":"scope-1'));
+  const only = join(dir, "only.jsonl");
+  writeFileSync(only, chain([JSON.parse(lines[1]!)].map(({ prev, ...e }) => e)).join("\n"));
+  const r3 = await v(only);
+  expect(r3.code).toBe(0);
+  expect(r3.out).toContain("recovered after a crash (no journal event)");
+});
+
+test("evidence: symlinked root or profile dir refused", async () => {
+  const { root, jp } = fixture();
+  symlinkSync(root, join(dir, "rootlink"));
+  expect((await run(["evidence", "list", "--dir", join(dir, "rootlink")])).code).toBe(1);
+  expect((await run(["evidence", "verify", "--dir", join(dir, "rootlink"), "--journal", jp, "thm/20261208T100000Z"])).code).toBe(1);
+  const r2 = join(dir, "ev2");
+  mkdirSync(r2);
+  symlinkSync(join(root, "thm"), join(r2, "thm"));
+  expect((await run(["evidence", "list", "thm", "--dir", r2])).code).toBe(1);
+  expect((await run(["evidence", "verify", "--dir", r2, "--journal", jp, "thm/20261208T100000Z"])).code).toBe(1);
+});
+
+test("evidence export: multi-chunk file, long names (ustar prefix), raw journal lines with prev", async () => {
+  const root = join(dir, "ev3");
+  const prof = "p".repeat(32);
+  const sess = "20261208T100000Z";
+  const d = join(root, prof, sess);
+  mkdirSync(d, { recursive: true });
+  const big = Buffer.alloc(2.5 * 1024 * 1024, 7);
+  const name = "scope-" + "x".repeat(70) + ".pcap.age"; // full path > 100 bytes
+  writeFileSync(join(d, name), big);
+  writeFileSync(join(d, "manifest.jsonl"), JSON.stringify({ event: "sealed", file: name, start: "2026-12-08T10:00:00Z" }) + "\n");
+  const j = chain([{ time: "2026-12-08T10:30:00Z", profile: prof, state: "armed", kind: "up", detail: "" }]);
+  const jp = join(dir, "j3.jsonl");
+  writeFileSync(jp, j.join("\n") + "\n");
+  const out = join(dir, "o3.tar");
+  expect((await run(["evidence", "export", prof, "--dir", root, "--journal", jp, "-o", out])).code).toBe(0);
+  const buf = readFileSync(out);
+  const got: Record<string, Buffer> = {};
+  for (let o = 0; buf[o] !== 0; ) {
+    const n = buf.subarray(o, o + 100).toString().replace(/\0.*/, "");
+    const pre = buf.subarray(o + 345, o + 500).toString().replace(/\0.*/, "");
+    const size = parseInt(buf.subarray(o + 124, o + 135).toString(), 8);
+    got[pre ? `${pre}/${n}` : n] = buf.subarray(o + 512, o + 512 + size);
+    o += 512 + Math.ceil(size / 512) * 512;
+  }
+  expect(got[`${prof}/${sess}/${name}`]!.equals(big)).toBe(true);
+  expect(got["journal.jsonl"]!.toString()).toBe(j[0] + "\n");
+  expect(got["SHA256SUMS"]!.toString()).toContain(`${createHash("sha256").update(big).digest("hex")}  ${prof}/${sess}/${name}`);
+  // unsplittable path -> clear error, no partial output left
+  const out2 = join(dir, "o4.tar");
+  writeFileSync(join(d, "y".repeat(120) + ".age"), "z");
+  writeFileSync(join(d, "manifest.jsonl"), JSON.stringify({ event: "sealed", file: "y".repeat(120) + ".age" }) + "\n");
+  const r = await run(["evidence", "export", prof, "--dir", root, "--journal", jp, "-o", out2]);
+  expect(r.code).toBe(1);
+  expect(r.err).toContain("path too long");
+  expect(existsSync(out2)).toBe(false);
+});
+
+test("evidence verify-archive: valid, tampered line, removed chain line, tampered .age", async () => {
+  const { root, jp, s } = fixture();
+  // a foreign-profile line in the middle of the journal: only its hash may appear in the archive
+  const evs = readFileSync(jp, "utf8").split("\n").map((l) => { const { prev, ...e } = JSON.parse(l); return e; });
+  evs.splice(1, 0, { time: "2026-12-08T10:31:00Z", profile: "other", state: "armed", kind: "up", detail: "secret" } as any);
+  writeFileSync(jp, chain(evs).join("\n"));
+  const tar = join(dir, "a.tar");
+  expect((await run(["evidence", "export", "thm", "--dir", root, "--journal", jp, "-o", tar])).code).toBe(0);
+  const x = Bun.spawnSync(["tar", "-tf", tar]);
+  expect(x.stdout.toString()).toContain("journal.chain");
+  const ok = await run(["evidence", "verify-archive", tar]);
+  expect(ok.code).toBe(0);
+  const unpack = (name: string) => {
+    const d = join(dir, name);
+    mkdirSync(d);
+    Bun.spawnSync(["tar", "-xf", tar, "-C", d]);
+    return d;
+  };
+  const repack = (d: string, name: string) => {
+    const t = join(dir, name);
+    Bun.spawnSync(["tar", "-cf", t, "-C", d, "README.txt", "SHA256SUMS", "journal.chain", "journal.jsonl", "thm/20261208T100000Z"]);
+    return t;
+  };
+  const d0 = unpack("x0");
+  expect(readFileSync(join(d0, "journal.jsonl"), "utf8")).not.toContain("secret");
+  expect(readFileSync(join(d0, "journal.chain"), "utf8").trim().split("\n").map((l) => l.split(" ")[2])).toEqual(["1", "0", "1"]);
+  // tampered included line
+  const d1 = unpack("x1");
+  writeFileSync(join(d1, "journal.jsonl"), readFileSync(join(d1, "journal.jsonl"), "utf8").replace("armed", "locked"));
+  let r = await run(["evidence", "verify-archive", repack(d1, "t1.tar")]);
+  expect(r.code).toBe(4);
+  expect(r.out).toContain("journal line 1 was modified");
+  // removed chain line
+  const d2 = unpack("x2");
+  const cl = readFileSync(join(d2, "journal.chain"), "utf8").trim().split("\n");
+  writeFileSync(join(d2, "journal.chain"), [cl[0], cl[2]].join("\n") + "\n");
+  r = await run(["evidence", "verify-archive", repack(d2, "t2.tar")]);
+  expect(r.code).toBe(4);
+  expect(r.out).toContain("CHAIN");
+  // tampered .age
+  const d3 = unpack("x3");
+  writeFileSync(join(d3, "thm/20261208T100000Z/scope-1.pcap.age"), "AAB");
+  r = await run(["evidence", "verify-archive", repack(d3, "t3.tar")]);
+  expect(r.code).toBe(4);
+  expect(r.out).toContain("MODIFIED  thm/20261208T100000Z/scope-1.pcap.age");
+  void s;
+});
