@@ -100,8 +100,10 @@ export function createStore(overrides: Partial<Deps> = {}) {
       const s = (await d.call("status", undefined, sock)) as unknown as Status;
       const { profiles } = (await d.call("list", undefined, sock)) as unknown as { profiles: Profile[] };
       if (my !== refreshSeq) return; // a newer refresh is in flight: do not overwrite fresh state with this snapshot
-      samples = { prev: samples.cur, cur: { rx: s.rx_bytes, tx: s.tx_bytes, at: now() } };
-      if (s.state === "disarmed" || s.profile !== state.status?.profile) hist = [];
+      const reset = s.state === "disarmed" || s.profile !== state.status?.profile;
+      if (reset) hist = [];
+      // a reset also drops the baseline: no sample may span the transition
+      samples = { prev: reset ? null : samples.cur, cur: { rx: s.rx_bytes, tx: s.tx_bytes, at: now() } };
       const { prev, cur } = samples;
       if (prev && cur!.at > prev.at) {
         const dt = (cur!.at - prev.at) / 1000;

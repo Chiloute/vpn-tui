@@ -15,7 +15,7 @@ const profile = (id: string, o: any = {}) => ({
 });
 const ev = (kind: string, detail = "", p: string | null = "a"): RpcEvent => ({ time: "2026-01-01T10:00:00Z", profile: p, state: "armed", kind, detail });
 
-function harness(o: { status?: Status; profiles?: any[]; handlers?: Record<string, (p: any) => unknown> } = {}) {
+function harness(o: { status?: Status; profiles?: any[]; handlers?: Record<string, (p: any) => unknown>; now?: () => number } = {}) {
   const calls: { method: string; params: any; opts?: any }[] = [];
   const subs: SubscribeOpts[] = [];
   let onEvent: (e: RpcEvent) => void = () => {};
@@ -42,6 +42,7 @@ function harness(o: { status?: Status; profiles?: any[]; handlers?: Record<strin
     deleteSecrets: async (id) => { deleted.push(id); },
     writeLhost: (ip) => { lhosts.push(ip); },
     readFile: () => "client\nremote h 1194\n",
+    now: o.now,
   });
   return { store, calls, subs, stored, deleted, lhosts, emit: (e: RpcEvent) => onEvent(e), setSecrets: (s: any) => (secrets = s) };
 }
@@ -316,26 +317,40 @@ test("toggle: OTP required -> returns otp without error, retry sends secrets.otp
 test("diagnostics: calls the method, errors go to lastError; rateHistory from refreshes", async () => {
   const d = { state: "armed", interface: "wg0", rules: "table", routes: [], route_leaks: [], dns: { backend: null, servers: [], domains: [] }, handshake_age_s: 3 };
   let t = 0, rx = 0, fail = false;
-  const h = harness({ handlers: { diagnostics: () => { if (fail) throw new RpcError(-32000, "boom"); return d; }, status: () => status({ rx_bytes: rx }) } });
+  const h = harness({ now: () => t, handlers: { diagnostics: () => { if (fail) throw new RpcError(-32000, "boom"); return d; }, status: () => status({ state: "armed", profile: "a", rx_bytes: rx }) } });
   expect(await h.store.diagnostics()).toEqual(d as any);
   expect(methods(h)).toContain("diagnostics");
   fail = true;
   expect(await h.store.diagnostics()).toBeUndefined();
   expect(h.store.getState().lastError).toContain("boom");
-  void t;
-  await h.store.refresh(); await Bun.sleep(5); rx = 1000; await h.store.refresh();
+  await h.store.refresh(); t = 1000; rx = 1000; await h.store.refresh();
   expect(h.store.rateHistory().length).toBe(1);
 });
 
 test("diagnostics: identical consecutive failures set lastError once; history cleared when disarmed", async () => {
   let st = status({ state: "armed", profile: "a", rx_bytes: 0 });
-  const h = harness({ handlers: { diagnostics: () => { throw new RpcError(-32000, "boom"); }, status: () => st } });
+  let t = 0;
+  const h = harness({ now: () => t, handlers: { diagnostics: () => { throw new RpcError(-32000, "boom"); }, status: () => st } });
   let n = 0;
   h.store.onChange((s) => { if (s.lastError) n++; });
   await h.store.diagnostics(); await h.store.diagnostics();
   expect(n).toBe(1);
-  await h.store.refresh(); await Bun.sleep(5); st = { ...st, rx_bytes: 1000 }; await h.store.refresh(); await Bun.sleep(5); st = { ...st, rx_bytes: 2000 }; await h.store.refresh();
+  await h.store.refresh(); t = 1000; st = { ...st, rx_bytes: 1000 }; await h.store.refresh(); t = 2000; st = { ...st, rx_bytes: 2000 }; await h.store.refresh();
   expect(h.store.rateHistory().length).toBe(2);
-  st = status(); await h.store.refresh();
+  t = 3000; st = status({ rx_bytes: 9000 }); await h.store.refresh();
   expect(h.store.rateHistory().length).toBe(0);
+  t = 4000; st = status({ rx_bytes: 9500 }); await h.store.refresh();
+  expect(h.store.rateHistory().length).toBe(0);
+});
+
+test("rateHistory: profile change A -> B restarts empty, first B sample after two B refreshes", async () => {
+  let st = status({ state: "armed", profile: "a", rx_bytes: 0 });
+  let t = 0;
+  const h = harness({ now: () => t, handlers: { status: () => st } });
+  await h.store.refresh(); t = 1000; st = { ...st, rx_bytes: 1000 }; await h.store.refresh();
+  expect(h.store.rateHistory().length).toBe(1);
+  t = 2000; st = { ...st, profile: "b", rx_bytes: 5000 }; await h.store.refresh();
+  expect(h.store.rateHistory().length).toBe(0);
+  t = 3000; st = { ...st, rx_bytes: 6000 }; await h.store.refresh();
+  expect(h.store.rateHistory().length).toBe(1);
 });
