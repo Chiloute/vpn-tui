@@ -131,14 +131,15 @@ The daemon builds the interface and the routing itself, through netlink. For a f
 
 ## Secrets
 
-1. **At import**, the client extracts the secrets before anything is sent: the `<auth-user-pass>` block of OpenVPN, `PrivateKey` and `PresharedKey` of WireGuard. The daemon never receives them at import, and rejects a file that still contains them.
+1. **At import**, the client extracts the secrets before anything is sent: the `<auth-user-pass>` block of OpenVPN, its private `<key>`, `<tls-auth>`, `<tls-crypt>` and `<tls-crypt-v2>` blocks (each replaced in the file by `<key>\n@keyring\n</key>`, same tag; the public `<ca>` and `<cert>` stay), `PrivateKey` and `PresharedKey` of WireGuard. The daemon never receives them at import, and rejects a file that still contains `<auth-user-pass>`. Plaintext private blocks are still accepted, so profiles imported before this change keep working: re-import them to move their key to the keyring.
 2. **In the keyring**, the client stores them with `secret-tool store`. The secret goes through stdin, not through arguments. The entry carries `service=vpn-tui` and `profile=<id>`.
-3. **At `up`**, the client reads them back and sends them in `up.params.secrets`. This is the only place where secrets travel on the socket.
+3. **At `up`**, the client reads them back and sends them in `up.params.secrets` (`inline` carries the private blocks, 16 KiB at most each). The daemon validates each one (well-formed PEM, OpenVPN static key or tls-crypt-v2 key) and refuses an `up` where a `@keyring` marker has no matching value (`-32602`, `missing inline secret: key`). This is the only place where secrets travel on the socket.
 4. **In the daemon**, they stay in memory only, in the active session, so that a reconnection can reuse them. `down`, `panic_off` and exhausted reconnection attempts drop the references (Go strings are not zeroed in place). They are not written to `state.json`, to the marker or to the journal. The type that holds them prints `[redacted]`.
 5. **OpenVPN** reads credentials from a file `/run/vpn-tui/auth-<id>`, created with `O_EXCL` and mode 0600 in a 0700 directory. The file is deleted as soon as the start returns, whether it succeeded or not. A user name or password containing a line break is refused. OpenVPN output lines that contain the user name or password are replaced by `[redacted]`, and so is the `auth-token`.
+   The private blocks are written back in place of the markers in the runtime configuration `/run/vpn-tui/ovpn-<id>.conf` (0600, removed at `Stop`). The stored `client.ovpn` never contains them. They are never logged by the daemon.
 6. **WireGuard** keys go to the kernel through netlink. No file is written.
 
-Remaining exposure: the inline `<key>` (client certificate key) and `<tls-crypt>` blocks of an OpenVPN file are not extracted. They stay in `client.ovpn` under `/var/lib/vpn-tui/profiles/<id>/` (0600, root).
+Remaining exposure: profiles imported before the extraction of the private blocks still hold their `<key>` and `<tls-crypt>` in `client.ovpn` under `/var/lib/vpn-tui/profiles/<id>/` (0600, root); there is no automatic migration, re-import them. While a tunnel is up, the runtime configuration holds the private blocks in `/run/vpn-tui` (0600, root, on tmpfs), and in the daemon memory for reconnection.
 
 ## systemd hardening
 

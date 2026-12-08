@@ -68,9 +68,10 @@ type StartOpts struct {
 	ID                 string // already-validated profile id
 	Iface              string
 	Config             *Config
-	Remotes            []Resolved // only these IPs are written to the runtime config
-	Username, Password string     // empty if no auth-user-pass
-	User, Group        string     // empty = no privilege drop
+	Remotes            []Resolved        // only these IPs are written to the runtime config
+	Username, Password string            // empty if no auth-user-pass
+	Inline             map[string]string // block name -> validated content replacing the @keyring markers (memory only)
+	User, Group        string            // empty = no privilege drop
 	ConnectTimeout     time.Duration
 	// OTP answers a static-challenge through the management interface (SCRV1); the auth file is then not used.
 	OTP string
@@ -169,7 +170,8 @@ func (p *Process) fail(err error) {
 }
 
 // runtimeConf removes remote/remote-random/dev/dev-type (outside blocks) and adds the resolved IPs.
-func runtimeConf(san []byte, rs []Resolved) []byte {
+// "@keyring" markers are replaced by inline (the file is 0600 in the run dir and removed at Stop).
+func runtimeConf(san []byte, rs []Resolved, inline map[string]string) []byte {
 	var out bytes.Buffer
 	block := ""
 	for _, l := range strings.Split(string(san), "\n") {
@@ -178,6 +180,10 @@ func runtimeConf(san []byte, rs []Resolved) []byte {
 		case t == "":
 			continue
 		case block != "":
+			if t == KeyringMarker && inline[block] != "" {
+				out.WriteString(inline[block])
+				continue
+			}
 			if t == "</"+block+">" {
 				block = ""
 			}
@@ -355,7 +361,7 @@ func Start(ctx context.Context, o StartOpts) (_ *Process, err error) {
 	if err = os.MkdirAll(o.RunDir, 0o700); err != nil {
 		return nil, err
 	}
-	if err = writeNew(p.conf, runtimeConf(o.Config.Sanitized, o.Remotes)); err != nil {
+	if err = writeNew(p.conf, runtimeConf(o.Config.Sanitized, o.Remotes, o.Inline)); err != nil {
 		return nil, err
 	}
 	if o.Username != "" && o.OTP == "" {

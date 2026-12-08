@@ -11,6 +11,8 @@ import (
 	"bytes"
 	"fmt"
 	"net/netip"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -30,6 +32,9 @@ type Remote struct {
 type Config struct {
 	Remotes   []Remote
 	Sanitized []byte
+	// Inline lists the private blocks (key, tls-auth, tls-crypt, tls-crypt-v2) holding the
+	// "@keyring" marker: their content must come from the client at up.
+	Inline []string
 }
 
 // RejectError describes why a config was rejected.
@@ -508,13 +513,75 @@ func tokenize(line string) ([]string, error) {
 
 var blocks = map[string]bool{"ca": true, "cert": true, "key": true, "tls-auth": true, "tls-crypt": true, "tls-crypt-v2": true}
 
-// checkPEM checks that the content is a sequence of PEM objects (or an OpenVPN
-// static key) and returns only the validated lines: comment lines outside
-// BEGIN/END (e.g. the `openvpn --genkey` header) are dropped.
-func checkPEM(lines []string) ([]string, string) {
-	label, n := "", 0
+// KeyringMarker replaces the content of a private block kept in the client's keyring.
+const KeyringMarker = "@keyring"
+
+var privateBlocks = map[string]bool{"key": true, "tls-auth": true, "tls-crypt": true, "tls-crypt-v2": true}
+
+// MaxInline is the maximum size of one inline secret.
+const MaxInline = 16 * 1024
+
+// Allowed BEGIN/END labels per block. Anything else is rejected.
+var blockLabels = map[string][]string{
+	"ca":           {"CERTIFICATE", "TRUSTED CERTIFICATE", "X509 CERTIFICATE"},
+	"cert":         {"CERTIFICATE", "TRUSTED CERTIFICATE", "X509 CERTIFICATE"},
+	"key":          {"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "ENCRYPTED PRIVATE KEY"},
+	"tls-auth":     {staticLabel},
+	"tls-crypt":    {staticLabel},
+	"tls-crypt-v2": {"OpenVPN tls-crypt-v2 client key"},
+}
+
+const staticLabel = "OpenVPN Static key V1"
+
+var (
+	pemHeaderRE = regexp.MustCompile(`^(Proc-Type|DEK-Info): [A-Za-z0-9,\-]+$`)
+	b64RE       = regexp.MustCompile(`^[A-Za-z0-9+/=]{1,76}$`)
+	hexRE       = regexp.MustCompile(`^[0-9a-fA-F]{1,64}$`)
+)
+
+// ValidateInline checks the content of a private block received from the keyring and
+// returns it normalized (exactly one validated object, nothing else). Stricter than
+// Parse for static keys: 16 lines of 32 hex characters.
+func ValidateInline(name, v string) (string, error) {
+	if !privateBlocks[name] {
+		return "", fmt.Errorf("unknown inline secret: %s", name)
+	}
+	bad := func(r string) (string, error) { return "", fmt.Errorf("invalid inline secret %s: %s", name, r) }
+	if len(v) > MaxInline {
+		return bad("too large")
+	}
+	var lines []string
+	for _, l := range strings.Split(v, "\n") {
+		if l = strings.TrimSpace(l); l != "" { // trims a CRLF; a CR inside a line is rejected below
+			lines = append(lines, l)
+		}
+	}
+	kept, r := checkBlock(name, lines, true)
+	if r != "" {
+		return bad(r)
+	}
+	if n := strings.Count(strings.Join(kept, "\n"), "-----BEGIN "); n != 1 {
+		return bad("exactly one object expected")
+	}
+	return strings.Join(kept, "\n") + "\n", nil
+}
+
+// checkBlock is the single validator of every inline block (Parse and ValidateInline).
+// Grammar, on trimmed non-empty lines: printable ASCII only (no control byte, no 0x7f,
+// no '<' or '>', so no line can look like a tag); before a BEGIN only '#'/';' comment
+// lines (dropped); then "-----BEGIN <label>-----" with an allowed label, optional
+// "Proc-Type:"/"DEK-Info:" headers (key blocks only), body lines (base64 up to 76
+// characters, or hex for static keys), "-----END <label>-----". Returns the kept lines.
+func checkBlock(name string, lines []string, strict bool) ([]string, string) {
+	static := name == "tls-auth" || name == "tls-crypt"
+	label, n, body := "", 0, 0
 	var kept []string
 	for _, l := range lines {
+		for i := 0; i < len(l); i++ {
+			if c := l[i]; c < 0x20 || c >= 0x7f || c == '<' || c == '>' {
+				return nil, "forbidden character"
+			}
+		}
 		if label == "" && (l[0] == '#' || l[0] == ';') {
 			continue
 		}
@@ -525,23 +592,30 @@ func checkPEM(lines []string) ([]string, string) {
 				return nil, "nested BEGIN"
 			}
 			label = strings.TrimSuffix(strings.TrimPrefix(l, "-----BEGIN "), "-----")
+			if !slices.Contains(blockLabels[name], label) {
+				return nil, "unexpected label"
+			}
+			body = 0
 		case strings.HasPrefix(l, "-----END ") && strings.HasSuffix(l, "-----"):
 			if label == "" || strings.TrimSuffix(strings.TrimPrefix(l, "-----END "), "-----") != label {
 				return nil, "END without matching BEGIN"
+			}
+			if static && strict && body != 16 {
+				return nil, "static key: 16 lines expected"
 			}
 			label = ""
 			n++
 		case label == "":
 			return nil, "content outside PEM"
+		case static:
+			if body++; !hexRE.MatchString(l) || strict && len(l) != 32 || body > 16 {
+				return nil, "invalid static key line"
+			}
+		case pemHeaderRE.MatchString(l) && name == "key" && body == 0:
+		case b64RE.MatchString(l):
+			body++
 		default:
-			if i := strings.Index(l, ": "); i > 0 { // PEM header
-				continue
-			}
-			for _, r := range l {
-				if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '+' || r == '/' || r == '=') {
-					return nil, "invalid character in PEM"
-				}
-			}
+			return nil, "invalid character in PEM"
 		}
 	}
 	if label != "" {
@@ -586,7 +660,13 @@ func Parse(content []byte) (*Config, error) {
 
 		if blockName != "" {
 			if line == "</"+blockName+">" {
-				kept, r := checkPEM(blockLines)
+				if privateBlocks[blockName] && len(blockLines) == 1 && blockLines[0] == KeyringMarker {
+					out.WriteString("<" + blockName + ">\n" + KeyringMarker + "\n</" + blockName + ">\n")
+					cfg.Inline = append(cfg.Inline, blockName)
+					blockName = ""
+					continue
+				}
+				kept, r := checkBlock(blockName, blockLines, false)
 				if r != "" {
 					return nil, &RejectError{blockLine, blockName, "invalid block (" + r + ")"}
 				}

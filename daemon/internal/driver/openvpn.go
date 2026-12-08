@@ -46,6 +46,12 @@ func (d OpenVPN) Endpoints(ctx context.Context, p *profile.Profile) ([]state.End
 	return out, nil
 }
 
+// secretErr is an ErrSecrets whose message is shown as is (-32602); never a secret value.
+type secretErr string
+
+func (e secretErr) Error() string        { return string(e) }
+func (e secretErr) Is(target error) bool { return target == ErrSecrets }
+
 func needsAuth(c *ovpn.Config) bool {
 	for _, l := range strings.Split(string(c.Sanitized), "\n") {
 		if f := strings.Fields(l); len(f) > 0 && f[0] == "auth-user-pass" {
@@ -67,6 +73,19 @@ func (d OpenVPN) Up(ctx context.Context, p *profile.Profile, s state.Secrets, ep
 			return nil, state.Info{}, fmt.Errorf("%w: missing username or password", ErrSecrets)
 		}
 		o.Username, o.Password, o.OTP = s.Username, s.Password, s.OTP
+	}
+	for _, n := range c.Inline {
+		v := map[string]string{"key": s.Inline.Key, "tls-auth": s.Inline.TLSAuth, "tls-crypt": s.Inline.TLSCrypt, "tls-crypt-v2": s.Inline.TLSCryptV2}[n]
+		if v == "" {
+			return nil, state.Info{}, secretErr("missing inline secret: " + strings.ReplaceAll(n, "-", "_"))
+		}
+		if v, err = ovpn.ValidateInline(n, v); err != nil {
+			return nil, state.Info{}, secretErr(err.Error())
+		}
+		if o.Inline == nil {
+			o.Inline = map[string]string{}
+		}
+		o.Inline[n] = v
 	}
 	for _, e := range eps {
 		o.Remotes = append(o.Remotes, ovpn.Resolved{IP: e.IP, Port: e.Port, Proto: e.Proto})

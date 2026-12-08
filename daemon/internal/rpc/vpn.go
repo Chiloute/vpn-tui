@@ -13,6 +13,7 @@ import (
 	"github.com/Chiloute/vpn-tui/daemon/internal/driver"
 	"github.com/Chiloute/vpn-tui/daemon/internal/events"
 	"github.com/Chiloute/vpn-tui/daemon/internal/nft"
+	"github.com/Chiloute/vpn-tui/daemon/internal/ovpn"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
 	"github.com/Chiloute/vpn-tui/daemon/internal/state"
 )
@@ -55,6 +56,12 @@ func (s *Server) vpnMethod(method string, raw json.RawMessage) (res any, e *rpcE
 			PrivateKey   string `json:"private_key"`
 			PresharedKey string `json:"preshared_key"`
 			OTP          string `json:"otp"`
+			Inline       *struct {
+				Key        string `json:"key"`
+				TLSAuth    string `json:"tls_auth"`
+				TLSCrypt   string `json:"tls_crypt"`
+				TLSCryptV2 string `json:"tls_crypt_v2"`
+			} `json:"inline"`
 		}
 	}
 	if len(raw) > 0 {
@@ -111,7 +118,18 @@ func (s *Server) vpnMethod(method string, raw json.RawMessage) (res any, e *rpcE
 		sec = state.Secrets{Username: p.Secrets.Username, Password: p.Secrets.Password,
 			PrivateKey: p.Secrets.PrivateKey, PresharedKey: p.Secrets.PresharedKey, OTP: p.Secrets.OTP}
 	}
-	if prof.Secrets.KeyringRef != "" && (prof.Type == profile.TypeOpenVPN && sec.Username == "" || prof.Type == profile.TypeWireGuard && sec.PrivateKey == "") {
+	if in := p.Secrets; in != nil && in.Inline != nil {
+		for n, v := range map[string]string{"key": in.Inline.Key, "tls-auth": in.Inline.TLSAuth, "tls-crypt": in.Inline.TLSCrypt, "tls-crypt-v2": in.Inline.TLSCryptV2} {
+			if v == "" {
+				continue
+			}
+			if _, err := ovpn.ValidateInline(n, v); err != nil {
+				return nil, &rpcError{CodeInvalidPar, err.Error()}, true
+			}
+		}
+		sec.Inline = state.InlineSecrets{Key: in.Inline.Key, TLSAuth: in.Inline.TLSAuth, TLSCrypt: in.Inline.TLSCrypt, TLSCryptV2: in.Inline.TLSCryptV2}
+	}
+	if prof.Secrets.KeyringRef != "" && (prof.Type == profile.TypeOpenVPN && sec.Username == "" && sec.Inline == (state.InlineSecrets{}) || prof.Type == profile.TypeWireGuard && sec.PrivateKey == "") {
 		return nil, &rpcError{CodeInvalidPar, "missing secrets for this profile"}, true
 	}
 	err = s.Mgr.Up(s.ctx, prof, sec)

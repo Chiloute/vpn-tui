@@ -47,7 +47,13 @@ type Endpoint struct {
 }
 
 // Secrets is never logged nor persisted.
-type Secrets struct{ Username, Password, PrivateKey, PresharedKey, OTP string }
+type Secrets struct {
+	Username, Password, PrivateKey, PresharedKey, OTP string
+	Inline                                            InlineSecrets // OpenVPN <key>/<tls-*> blocks; kept for reconnection like the password
+}
+
+// InlineSecrets holds the private OpenVPN blocks replaced by "@keyring" in the stored profile.
+type InlineSecrets struct{ Key, TLSAuth, TLSCrypt, TLSCryptV2 string }
 
 func (Secrets) String() string   { return "[redacted]" }
 func (Secrets) GoString() string { return "[redacted]" }

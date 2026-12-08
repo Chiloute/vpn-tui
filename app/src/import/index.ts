@@ -1,6 +1,7 @@
 export type ProfileType = "openvpn" | "wireguard";
+export type Inline = { key?: string; tls_auth?: string; tls_crypt?: string; tls_crypt_v2?: string };
 export type Secrets =
-  | { username: string; password: string }
+  | { username?: string; password?: string; inline?: Inline }
   | { private_key: string; preshared_key?: string };
 
 export function detectType(content: string, filename?: string): ProfileType {
@@ -34,7 +35,34 @@ export function extractSecrets(type: ProfileType, content: string): { content: s
   return type === "openvpn" ? extractOpenvpn(content) : extractWireguard(content);
 }
 
+const INLINE_BLOCKS = [
+  ["key", "key"],
+  ["tls-auth", "tls_auth"],
+  ["tls-crypt", "tls_crypt"],
+  ["tls-crypt-v2", "tls_crypt_v2"],
+] as const;
+
+// Moves the private <key>/<tls-*> blocks out of the file: the marker keeps the tag, the content goes to the keyring.
 function extractOpenvpn(content: string) {
+  const r = extractAuth(content);
+  const inline: Inline = {};
+  let out = r.content;
+  for (const [tag, field] of INLINE_BLOCKS) {
+    const re = new RegExp(`^[ \\t]*<${tag}>[ \\t]*\\r?\\n([\\s\\S]*?)^[ \\t]*</${tag}>[ \\t]*\\r?(\\n|$)`, "m");
+    const m = re.exec(out);
+    if (!m) continue;
+    const body = m[1]!.trim();
+    if (body === "@keyring") continue;
+    if (body === "") throw new Error(`empty <${tag}> block`);
+    if (out.split(`<${tag}>`).length > 2) throw new Error(`multiple <${tag}> blocks`);
+    out = out.slice(0, m.index) + `<${tag}>\n@keyring\n</${tag}>\n` + out.slice(m.index + m[0].length);
+    inline[field] = body.replace(/\r/g, "") + "\n";
+  }
+  if (Object.keys(inline).length === 0) return r;
+  return { content: out, secrets: { ...r.secrets, inline } as Secrets };
+}
+
+function extractAuth(content: string): { content: string; secrets: Secrets | null } {
   if (/^[ \t]*auth-user-pass[ \t]+\S/m.test(content)) {
     throw new Error("`auth-user-pass <file>` is not supported: use an <auth-user-pass> block or the bare directive");
   }

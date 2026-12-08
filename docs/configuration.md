@@ -83,11 +83,11 @@ The DNS pushed by an OpenVPN server is not applied (see [security.md](security.m
 
 #### `secrets.keyring_ref`
 
-Reference of the Secret Service entry. At import, the daemon sets it to `vpn-tui/<id>` for every WireGuard profile and for an OpenVPN profile whose configuration contains `auth-user-pass`. Profiles without secrets have an empty value. The daemon never reads the keyring: the client stores and reads the secrets with `secret-tool`, attributes `service=vpn-tui` and `profile=<id>`, JSON content:
+Reference of the Secret Service entry. At import, the daemon sets it to `vpn-tui/<id>` for every WireGuard profile and for an OpenVPN profile whose configuration contains `auth-user-pass` or a `@keyring` marker in a `<key>`, `<tls-auth>`, `<tls-crypt>` or `<tls-crypt-v2>` block. Profiles without secrets have an empty value. The daemon never reads the keyring: the client stores and reads the secrets with `secret-tool`, attributes `service=vpn-tui` and `profile=<id>`, JSON content:
 
 | Type | Content |
 | --- | --- |
-| OpenVPN | `{"username": "...", "password": "..."}` |
+| OpenVPN | `{"username": "...", "password": "...", "inline": {"key": "...", "tls_auth": "...", "tls_crypt": "...", "tls_crypt_v2": "..."}}`: `username`/`password` only with `auth-user-pass`, `inline` only with the private blocks that were in the file (each key optional, PEM or OpenVPN static key text, 16 KiB at most) |
 | WireGuard | `{"private_key": "...", "preshared_key": "..."}` (`preshared_key` optional) |
 
 ## TUI configuration: `~/.config/vpn-tui/config.yaml`

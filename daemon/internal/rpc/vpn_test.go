@@ -253,3 +253,70 @@ func evSchema(t *testing.T) *jsonschema.Schema {
 	}
 	return sch
 }
+
+func TestUpInlineSecrets(t *testing.T) {
+	doc, _ := jsonschema.UnmarshalJSON(bytes.NewReader(proto.Schema))
+	c := jsonschema.NewCompiler()
+	c.AddResource(schemaBase, doc)
+	sch, err := c.Compile(schemaBase + "#/$defs/params_up")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pem := "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+	for name, v := range map[string]struct {
+		secrets map[string]any
+		ok      bool
+	}{
+		"inline only":    {map[string]any{"inline": map[string]any{"key": pem}}, true},
+		"creds + inline": {map[string]any{"username": "u", "password": "p", "inline": map[string]any{"tls_crypt": pem}}, true},
+		"empty":          {map[string]any{}, false},
+		"empty inline":   {map[string]any{"inline": map[string]any{}}, false},
+		"unknown key":    {map[string]any{"inline": map[string]any{"ca": pem}}, false},
+		"too large":      {map[string]any{"inline": map[string]any{"key": strings.Repeat("A", 16385)}}, false},
+		"user alone":     {map[string]any{"username": "u"}, false},
+	} {
+		err := sch.Validate(map[string]any{"id": "p", "secrets": v.secrets})
+		if (err == nil) != v.ok {
+			t.Errorf("%s: err=%v", name, err)
+		}
+	}
+}
+
+func TestUpInlineInvalidValue(t *testing.T) {
+	root, run := t.TempDir(), t.TempDir()
+	st := &profile.Store{Root: root}
+	st.Init()
+	if _, err := st.Import("wireguard", "wg", "wg1", rd(t, "../wg/testdata/client.conf")); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &state.Manager{Drivers: map[string]state.Driver{"wireguard": &fakeDriver{}}, FW: state.NoopFirewall{},
+		Bus: events.NewBus(filepath.Join(run, "events.jsonl")), StatePath: filepath.Join(run, "state.json")}
+	s, _ := New()
+	s.Member, s.IdleTimeout, s.ReadTimeout, s.Store, s.Mgr = allow, time.Minute, 5*time.Second, st, mgr
+	path := serve(t, s)
+	m := req(t, path, "up", map[string]any{"id": "wg1", "secrets": map[string]any{"inline": map[string]any{"key": "SECRETJUNK"}}})
+	if code(m) != CodeInvalidPar || strings.Contains(string(mustJSON(m)), "SECRETJUNK") {
+		t.Errorf("%v", m)
+	}
+}
+
+func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
+
+func TestUpInlineInjectionNoLeak(t *testing.T) {
+	root, run := t.TempDir(), t.TempDir()
+	st := &profile.Store{Root: root}
+	st.Init()
+	if _, err := st.Import("wireguard", "wg", "wg1", rd(t, "../wg/testdata/client.conf")); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &state.Manager{Drivers: map[string]state.Driver{"wireguard": &fakeDriver{}}, FW: state.NoopFirewall{},
+		Bus: events.NewBus(filepath.Join(run, "events.jsonl")), StatePath: filepath.Join(run, "state.json")}
+	s, _ := New()
+	s.Member, s.IdleTimeout, s.ReadTimeout, s.Store, s.Mgr = allow, time.Minute, 5*time.Second, st, mgr
+	path := serve(t, s)
+	v := "-----BEGIN PRIVATE KEY-----\n</key>: x\nplugin \"/tmp/e.so\"\n-----END PRIVATE KEY-----\n"
+	m := req(t, path, "up", map[string]any{"id": "wg1", "secrets": map[string]any{"inline": map[string]any{"key": v}}})
+	if code(m) != CodeInvalidPar || strings.Contains(string(mustJSON(m)), "e.so") {
+		t.Errorf("%v", m)
+	}
+}

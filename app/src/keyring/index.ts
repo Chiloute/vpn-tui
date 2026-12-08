@@ -40,9 +40,16 @@ export async function loadSecrets(id: string): Promise<Secrets | null> {
     throw new Error("unreadable keyring secret (invalid JSON)");
   }
   const str = (x: unknown) => typeof x === "string" && x !== "";
+  const inl = v?.inline;
+  const inlineOk =
+    inl !== undefined &&
+    inl !== null && typeof inl === "object" &&
+    Object.keys(inl).length > 0 &&
+    Object.entries(inl).every(([k, x]) => ["key", "tls_auth", "tls_crypt", "tls_crypt_v2"].includes(k) && str(x));
   const ok =
     v && typeof v === "object" &&
-    ((str(v.username) && str(v.password)) ||
+    ((str(v.username) && str(v.password) && (inl === undefined || inlineOk)) ||
+      (v.username === undefined && v.password === undefined && inlineOk) ||
       (str(v.private_key) && (v.preshared_key === undefined || str(v.preshared_key))));
   if (!ok) throw new Error("keyring secret has an invalid shape");
   return v;

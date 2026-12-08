@@ -253,3 +253,14 @@ func TestExtendedModel(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestImportInlineOnlyKeyringRef(t *testing.T) {
+	s := newStore(t)
+	p, err := s.Import("openvpn", "o", "o1", "client\nremote 192.0.2.1 1194\n<key>\n@keyring\n</key>\n")
+	if err != nil || p.Secrets.KeyringRef != "vpn-tui/o1" {
+		t.Fatalf("%v %v", p, err)
+	}
+	if q, err := s.Import("openvpn", "p", "o2", "client\nremote 192.0.2.1 1194\n"); err != nil || q.Secrets.KeyringRef != "" {
+		t.Fatalf("%v %v", q, err)
+	}
+}

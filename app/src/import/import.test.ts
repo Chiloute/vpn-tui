@@ -77,3 +77,40 @@ test("slugify", () => {
   expect(slugify("a".repeat(50))).toBe("a".repeat(32));
   expect(() => slugify("***")).toThrow();
 });
+
+test("openvpn: <key> and <tls-crypt> move to the keyring, <ca>/<cert> stay", () => {
+  const f = `client
+remote 10.0.0.1 1194
+<ca>
+CA
+</ca>
+<cert>
+CERT
+</cert>
+<key>
+-----BEGIN PRIVATE KEY-----
+SECRETKEY
+-----END PRIVATE KEY-----
+</key>
+<tls-crypt>
+-----BEGIN OpenVPN Static key V1-----
+SECRETTC
+-----END OpenVPN Static key V1-----
+</tls-crypt>
+`;
+  const r = extractSecrets("openvpn", f);
+  expect(r.content).toContain("<key>\n@keyring\n</key>\n");
+  expect(r.content).toContain("<tls-crypt>\n@keyring\n</tls-crypt>\n");
+  expect(r.content).toContain("<ca>\nCA\n</ca>");
+  expect(r.content).toContain("<cert>\nCERT\n</cert>");
+  expect(r.content).not.toContain("SECRET");
+  const s = r.secrets as any;
+  expect(s.username).toBeUndefined();
+  expect(s.inline.key).toBe("-----BEGIN PRIVATE KEY-----\nSECRETKEY\n-----END PRIVATE KEY-----\n");
+  expect(s.inline.tls_crypt).toContain("SECRETTC");
+  expect(Object.keys(s.inline).sort()).toEqual(["key", "tls_crypt"]);
+  const both = extractSecrets("openvpn", f + "<auth-user-pass>\nu\np\n</auth-user-pass>\n").secrets as any;
+  expect(both.username).toBe("u");
+  expect(both.inline.key).toBeDefined();
+  expect(() => extractSecrets("openvpn", f + f)).toThrow("multiple");
+});

@@ -93,11 +93,23 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["username", "password"],
+          "anyOf": [{ "required": ["username", "password"] }, { "required": ["inline"] }],
+          "dependentRequired": { "username": ["password"], "password": ["username"] },
           "properties": {
             "username": { "type": "string", "minLength": 1, "maxLength": 256 },
             "password": { "type": "string", "maxLength": 1024 },
-            "otp": { "type": "string", "pattern": "^[A-Za-z0-9]{1,32}$", "minLength": 1, "maxLength": 32 }
+            "otp": { "type": "string", "pattern": "^[A-Za-z0-9]{1,32}$", "minLength": 1, "maxLength": 32 },
+            "inline": {
+              "type": "object",
+              "additionalProperties": false,
+              "minProperties": 1,
+              "properties": {
+                "key": { "type": "string", "minLength": 1, "maxLength": 16384 },
+                "tls_auth": { "type": "string", "minLength": 1, "maxLength": 16384 },
+                "tls_crypt": { "type": "string", "minLength": 1, "maxLength": 16384 },
+                "tls_crypt_v2": { "type": "string", "minLength": 1, "maxLength": 16384 }
+              }
+            }
           }
         },
         {

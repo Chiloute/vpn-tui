@@ -186,7 +186,7 @@ func TestRuntimeConf(t *testing.T) {
 	san := "client\ndev tun\ndev-type tun\nremote a.example.com 1194 udp\nremote b.example.com 443 tcp\nremote-random\nverb 3\n" +
 		"<ca>\n-----BEGIN CERTIFICATE-----\ndev\nremote\n-----END CERTIFICATE-----\n</ca>\n"
 	got := string(runtimeConf([]byte(san), []Resolved{
-		{netip.MustParseAddr("203.0.113.1"), 1194, "udp"}, {netip.MustParseAddr("2001:db8::1"), 443, "tcp"}}))
+		{netip.MustParseAddr("203.0.113.1"), 1194, "udp"}, {netip.MustParseAddr("2001:db8::1"), 443, "tcp"}}, nil))
 	for _, bad := range []string{"example.com", "remote-random", "dev tun", "dev-type"} {
 		if strings.Contains(got, bad) {
 			t.Errorf("%q should be removed:\n%s", bad, got)
@@ -413,5 +413,40 @@ func TestAdopt(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "ovpn-x.conf")); err == nil {
 		t.Fatal("RunDir file not cleaned up")
+	}
+}
+
+func TestStartInlineSecretReinjected(t *testing.T) {
+	var logs syncBuf
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(old)
+
+	const key = "-----BEGIN PRIVATE KEY-----\nSUPERSECRETKEY\n-----END PRIVATE KEY-----\n"
+	o := testOpts(t, "ok")
+	o.Config = &Config{Sanitized: []byte("client\n<ca>\n-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n</ca>\n<key>\n@keyring\n</key>\n")}
+	o.Inline = map[string]string{"key": key}
+	p, err := Start(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(o.RunDir, "ovpn-p1.conf")
+	st, _ := os.Stat(f)
+	conf, _ := os.ReadFile(f)
+	if st.Mode().Perm() != 0o600 || !strings.Contains(string(conf), "<key>\n"+key+"</key>\n") || strings.Contains(string(conf), "@keyring") {
+		t.Errorf("conf %v: %q", st.Mode(), conf)
+	}
+	p.Stop()
+	assertClean(t, o.RunDir)
+	if strings.Contains(logs.String(), "SUPERSECRETKEY") {
+		t.Errorf("secret in logs: %s", logs.String())
+	}
+}
+
+func TestRuntimeConfInline(t *testing.T) {
+	san := "client\n<tls-crypt>\n@keyring\n</tls-crypt>\n<key>\n@keyring\n</key>\n"
+	got := string(runtimeConf([]byte(san), nil, map[string]string{"tls-crypt": "TC\n"}))
+	if !strings.Contains(got, "<tls-crypt>\nTC\n</tls-crypt>\n") || !strings.Contains(got, "<key>\n@keyring\n</key>") {
+		t.Errorf("%q", got)
 	}
 }

@@ -200,7 +200,14 @@ test("createProfile OpenVPN: valid content, secrets to keyring, nothing in profi
   expect(sent.id).toBe("mon-vpn");
   expect(sent.content).toContain("remote vpn.example.org 1194");
   expect(sent.content).not.toContain("s3cretpw");
-  expect(h.stored).toEqual([["mon-vpn", { username: "alice", password: "s3cretpw" }]]);
+  expect(sent.content).not.toContain("PRIVATEKEYDATA");
+  expect(sent.content).not.toContain("TLSCRYPTKEY");
+  expect(sent.content).toContain("<key>\n@keyring\n</key>");
+  const st = h.stored[0]![1] as any;
+  expect(h.stored[0]![0]).toBe("mon-vpn");
+  expect([st.username, st.password]).toEqual(["alice", "s3cretpw"]);
+  expect(st.inline.key).toContain("PRIVATEKEYDATA");
+  expect(st.inline.tls_crypt).toContain("TLSCRYPTKEY");
   expect(h.store.getState().lastError).toBeNull();
 });
 
@@ -265,4 +272,30 @@ test("bannerModel: color, leaks, lhost6, mission labels", () => {
   expect(lbl(-H, 5 * H)).toBe("expire dans 5h");
   expect(lbl(-3 * H, -H)).toBe("expiré");
   expect(lbl(2 * H, 9 * H)).toBe("commence dans 2h");
+});
+
+test("inline-only .ovpn: keyring gets inline at import, up sends secrets.inline", async () => {
+  const content = `client
+remote h 1194
+<key>
+-----BEGIN PRIVATE KEY-----
+SECRETKEY
+-----END PRIVATE KEY-----
+</key>
+<tls-crypt>
+-----BEGIN OpenVPN Static key V1-----
+SECRETTC
+-----END OpenVPN Static key V1-----
+</tls-crypt>
+`;
+  const h = harness({ profiles: [profile("x", { has_secrets: true })] });
+  await h.store.importProfile({ filename: "x.ovpn", content, name: "X" });
+  const sent = h.calls.find((c) => c.method === "profile_import")!.params;
+  expect(sent.content).not.toContain("SECRET");
+  const st = h.stored[0]![1] as any;
+  expect(st.username).toBeUndefined();
+  expect(Object.keys(st.inline).sort()).toEqual(["key", "tls_crypt"]);
+  h.setSecrets(st);
+  await h.store.toggle("x");
+  expect(h.calls.find((c) => c.method === "up")!.params).toEqual({ id: "x", secrets: st });
 });

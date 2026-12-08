@@ -416,3 +416,78 @@ func TestEnterpriseDirectives(t *testing.T) {
 		}
 	}
 }
+
+const staticKey = "-----BEGIN OpenVPN Static key V1-----\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n00112233445566778899aabbccddeeff\n-----END OpenVPN Static key V1-----\n"
+
+func TestParseKeyringMarker(t *testing.T) {
+	base := "client\nremote 192.0.2.1 1194\n"
+	c, err := Parse([]byte(base + "<key>\n@keyring\n</key>\n<tls-crypt>\n  @keyring\n</tls-crypt>\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(c.Inline, ",") != "key,tls-crypt" || !strings.Contains(string(c.Sanitized), "<key>\n@keyring\n</key>\n") {
+		t.Errorf("%v %q", c.Inline, c.Sanitized)
+	}
+	for _, blk := range []string{"ca", "cert"} {
+		if _, err := Parse([]byte(base + "<" + blk + ">\n@keyring\n</" + blk + ">\n")); err == nil {
+			t.Errorf("marker accepted in <%s>", blk)
+		}
+	}
+	if _, err := Parse([]byte(base + "<key>\n@keyring\nx\n</key>\n")); err == nil {
+		t.Error("marker mixed with content accepted")
+	}
+	// legacy profile: plaintext blocks still parse, no marker
+	c, err = Parse([]byte(base + "<tls-crypt>\n" + staticKey + "</tls-crypt>\n"))
+	if err != nil || len(c.Inline) != 0 {
+		t.Errorf("legacy: %v %v", c, err)
+	}
+}
+
+func TestValidateInline(t *testing.T) {
+	const pk = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+	ok := map[string]string{"key": pk, "tls-auth": staticKey, "tls-crypt": staticKey,
+		"tls-crypt-v2": "-----BEGIN OpenVPN tls-crypt-v2 client key-----\nAAAA\n-----END OpenVPN tls-crypt-v2 client key-----\n"}
+	for n, v := range ok {
+		if _, err := ValidateInline(n, v); err != nil {
+			t.Errorf("%s: %v", n, err)
+		}
+	}
+	bad := map[string][2]string{"wrong label": {"tls-crypt", pk}, "key as static": {"key", staticKey}, "empty": {"key", "\n"},
+		"junk": {"key", "hello"}, "two objects": {"key", pk + pk}, "too big": {"key", strings.Repeat("A", MaxInline+1)}, "unknown": {"ca", pk}}
+	for n, a := range bad {
+		if _, err := ValidateInline(a[0], a[1]); err == nil {
+			t.Errorf("%s accepted", n)
+		}
+	}
+}
+
+func TestInlineInjectionRejected(t *testing.T) {
+	const pk = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+	payloads := map[string]string{
+		"close tag + plugin": "-----BEGIN PRIVATE KEY-----\n</key>: x\nplugin \"/tmp/e.so\" \"a: b\"\n-----END PRIVATE KEY-----\n",
+		"header NUL":         "-----BEGIN PRIVATE KEY-----\nA: b\x00c\n-----END PRIVATE KEY-----\n",
+		"header CR":          "-----BEGIN PRIVATE KEY-----\nA: b\rup x\n-----END PRIVATE KEY-----\n",
+		"unknown header":     "-----BEGIN PRIVATE KEY-----\nA: b\nAAAA\n-----END PRIVATE KEY-----\n",
+		"script-security":    pk + "script-security 2\n",
+		"bare close":         "-----BEGIN PRIVATE KEY-----\n</key>\n-----END PRIVATE KEY-----\n",
+		"ca tag":             "-----BEGIN PRIVATE KEY-----\n<ca>\n-----END PRIVATE KEY-----\n",
+		"CR middle":          "-----BEGIN PRIVATE KEY-----\nAA\rAA\n-----END PRIVATE KEY-----\n",
+		"NUL":                "-----BEGIN PRIVATE KEY-----\nAA\x00AA\n-----END PRIVATE KEY-----\n",
+		"comment injection":  "# x\rplugin y\n" + pk,
+	}
+	for n, v := range payloads {
+		for _, blk := range []string{"key", "tls-crypt"} {
+			if _, err := ValidateInline(blk, v); err == nil {
+				t.Errorf("ValidateInline(%s) accepted %s", blk, n)
+			} else if strings.Contains(err.Error(), "plugin") || strings.Contains(err.Error(), "script-security") {
+				t.Errorf("error leaks the value: %v", err)
+			}
+		}
+		for _, blk := range []string{"key", "tls-crypt", "ca"} {
+			f := "client\nremote 192.0.2.1 1194\n<" + blk + ">\n" + v + "</" + blk + ">\n"
+			if _, err := Parse([]byte(f)); err == nil {
+				t.Errorf("Parse(<%s>) accepted %s", blk, n)
+			}
+		}
+	}
+}

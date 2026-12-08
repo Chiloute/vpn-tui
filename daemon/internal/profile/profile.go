@@ -399,6 +399,9 @@ func (s *Store) Import(typ, name, id, content string) (*Profile, error) {
 			return nil, err
 		}
 		clean = c.Sanitized
+		if len(c.Inline) > 0 {
+			p.Secrets.KeyringRef = "vpn-tui/" + p.ID
+		}
 		for _, l := range strings.Split(string(clean), "\n") {
 			if f := strings.Fields(l); len(f) > 0 && f[0] == "auth-user-pass" {
 				p.Secrets.KeyringRef = "vpn-tui/" + p.ID

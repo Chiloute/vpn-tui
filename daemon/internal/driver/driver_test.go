@@ -126,3 +126,22 @@ func TestDNSRecorder(t *testing.T) {
 		t.Errorf("%+v", d)
 	}
 }
+
+func TestOpenVPNUpMissingInline(t *testing.T) {
+	root := t.TempDir()
+	st := &profile.Store{Root: root}
+	st.Init()
+	conf := "client\nremote 192.0.2.1 1194\n<key>\n@keyring\n</key>\n"
+	if _, err := st.Import("openvpn", "o", "o1", conf); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := st.Get("o1")
+	_, _, err := OpenVPN{Store: st, RunDir: t.TempDir(), Bin: "/nonexistent"}.Up(context.Background(), p, state.Secrets{}, nil)
+	if !errors.Is(err, ErrSecrets) || err.Error() != "missing inline secret: key" {
+		t.Fatalf("%v", err)
+	}
+	_, _, err = OpenVPN{Store: st, RunDir: t.TempDir(), Bin: "/nonexistent"}.Up(context.Background(), p, state.Secrets{Inline: state.InlineSecrets{Key: "-----BEGIN PRIVATE KEY-----\n</key>: junk\n-----END PRIVATE KEY-----\n"}}, nil)
+	if !errors.Is(err, ErrSecrets) || strings.Contains(err.Error(), "junk") {
+		t.Fatalf("%v", err)
+	}
+}

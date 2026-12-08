@@ -58,6 +58,12 @@ test("invalid id, invalid shape, binary absent", async () => {
   await expect(loadSecrets("../x")).rejects.toThrow(/invalid/);
   writeFileSync(join(dir, "store"), '{"foo":1}');
   await expect(loadSecrets("thm")).rejects.toThrow(/invalid shape/);
+  for (const bad of ['{"inline":{}}', '{"inline":{"ca":"x"}}', '{"username":"u","password":"p","inline":{"key":""}}']) {
+    writeFileSync(join(dir, "store"), bad);
+    await expect(loadSecrets("thm")).rejects.toThrow(/invalid shape/);
+  }
+  writeFileSync(join(dir, "store"), '{"inline":{"key":"K","tls_crypt":"T"}}');
+  expect(await loadSecrets("thm")).toEqual({ inline: { key: "K", tls_crypt: "T" } });
   writeFileSync(join(dir, "store"), "pas du json");
   await expect(loadSecrets("thm")).rejects.toThrow(/JSON/);
   process.env.VPN_TUI_SECRET_TOOL = join(dir, "absent");
