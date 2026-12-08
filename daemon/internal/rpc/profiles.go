@@ -60,10 +60,13 @@ func view(p *profile.Profile) map[string]any {
 	}
 	return map[string]any{
 		"id": p.ID, "name": p.Name, "type": p.Type, "tags": nn(p.Tags), "color": p.Color,
-		"scope":       map[string]any{"cidrs": nn(p.Scope.CIDRs), "exclude": nn(p.Scope.Exclude), "learned": nn(p.Scope.Learned), "forbidden": nn(p.Scope.Forbidden)},
-		"killswitch":  map[string]any{"enabled": p.Killswitch.Enabled, "allow_internet": p.Killswitch.AllowInternet, "block_ipv6": p.Killswitch.BlockIPv6, "require_scope": p.Killswitch.RequireScope, "nat": p.Killswitch.NAT},
-		"dns":         map[string]any{"servers": nn(p.DNS.Servers), "force": p.DNS.Force, "domains": nn(p.DNS.Domains)},
-		"engagement":  map[string]any{"not_before": p.Engagement.NotBefore, "not_after": p.Engagement.NotAfter, "record_egress": p.Engagement.RecordEgress},
+		"scope":      map[string]any{"cidrs": nn(p.Scope.CIDRs), "exclude": nn(p.Scope.Exclude), "learned": nn(p.Scope.Learned), "forbidden": nn(p.Scope.Forbidden)},
+		"killswitch": map[string]any{"enabled": p.Killswitch.Enabled, "allow_internet": p.Killswitch.AllowInternet, "block_ipv6": p.Killswitch.BlockIPv6, "require_scope": p.Killswitch.RequireScope, "nat": p.Killswitch.NAT},
+		"dns":        map[string]any{"servers": nn(p.DNS.Servers), "force": p.DNS.Force, "domains": nn(p.DNS.Domains)},
+		"engagement": map[string]any{"not_before": p.Engagement.NotBefore, "not_after": p.Engagement.NotAfter, "record_egress": p.Engagement.RecordEgress},
+		"evidence": map[string]any{"enabled": p.Evidence.Enabled, "full_payload": p.Evidence.FullPayload, "recipients": nn(p.Evidence.Recipients),
+			"rotate_minutes": p.Evidence.RotateMinutes, "rotate_mb": p.Evidence.RotateMB, "max_mb": p.Evidence.MaxMB,
+			"retention_days_pcap": p.Evidence.RetentionDaysPcap, "retention_days_flows": p.Evidence.RetentionDaysFlows},
 		"hosts":       hosts,
 		"has_secrets": p.Secrets.KeyringRef != "",
 	}
@@ -115,6 +118,7 @@ func (s *Server) profileMethod(method string, raw json.RawMessage) (res any, e *
 		Tags                  *[]string
 		Scope, Killswitch     json.RawMessage
 		DNS, Engagement       json.RawMessage
+		Evidence              json.RawMessage
 		Hosts                 *map[string]string
 	}
 	if len(raw) > 0 {
@@ -160,7 +164,9 @@ func (s *Server) profileMethod(method string, raw json.RawMessage) (res any, e *
 		if u.Scope, err = merge(p.Scope, cur.Scope); err == nil {
 			if u.Killswitch, err = merge(p.Killswitch, cur.Killswitch); err == nil {
 				if u.DNS, err = merge(p.DNS, cur.DNS); err == nil {
-					u.Engagement, err = merge(p.Engagement, cur.Engagement)
+					if u.Engagement, err = merge(p.Engagement, cur.Engagement); err == nil {
+						u.Evidence, err = merge(p.Evidence, cur.Evidence)
+					}
 				}
 			}
 		}

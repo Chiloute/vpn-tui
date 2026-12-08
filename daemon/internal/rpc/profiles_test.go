@@ -218,3 +218,22 @@ func TestProfileUpdateKeepsNewFields(t *testing.T) {
 		t.Fatalf("explicit values not applied: %v", r)
 	}
 }
+
+func TestProfileUpdateEvidencePartialMerge(t *testing.T) {
+	path, _ := startStore(t)
+	req(t, path, "profile_import", map[string]any{"type": "wireguard", "name": "w", "id": "w", "content": rd(t, "../wg/testdata/client.conf")})
+	m := req(t, path, "profile_update", map[string]any{"id": "w", "evidence": map[string]any{"rotate_mb": 50, "full_payload": true}})
+	validate(t, m, "result_profile_update")
+	m = req(t, path, "profile_update", map[string]any{"id": "w", "evidence": map[string]any{"max_mb": 500}})
+	validate(t, m, "result_profile_update")
+	e, _ := m["result"].(map[string]any)["evidence"].(map[string]any)
+	if e["rotate_mb"] != float64(50) || e["full_payload"] != true || e["max_mb"] != float64(500) || e["rotate_minutes"] != float64(15) {
+		t.Fatalf("merge: %v", e)
+	}
+	if m = req(t, path, "profile_update", map[string]any{"id": "w", "evidence": map[string]any{"bogus": 1}}); m["error"] == nil {
+		t.Fatal("unknown field accepted")
+	}
+	if m = req(t, path, "profile_update", map[string]any{"id": "w", "evidence": map[string]any{"enabled": true}}); m["error"] == nil {
+		t.Fatal("enabled without recipients accepted")
+	}
+}

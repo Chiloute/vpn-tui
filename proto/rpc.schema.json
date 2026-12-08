@@ -101,6 +101,35 @@
         "record_egress": { "type": "boolean" }
       }
     },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "full_payload", "recipients", "rotate_minutes", "rotate_mb", "max_mb", "retention_days_pcap", "retention_days_flows"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "full_payload": { "type": "boolean" },
+        "recipients": { "type": "array", "maxItems": 16, "items": { "type": "string", "minLength": 1, "maxLength": 1024 } },
+        "rotate_minutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+        "rotate_mb": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "max_mb": { "type": "integer", "minimum": 100, "maximum": 1048576 },
+        "retention_days_pcap": { "type": "integer", "minimum": 1, "maximum": 3650 },
+        "retention_days_flows": { "type": "integer", "minimum": 1, "maximum": 3650 }
+      }
+    },
+    "evidence_patch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "full_payload": { "type": "boolean" },
+        "recipients": { "type": "array", "maxItems": 16, "items": { "type": "string", "minLength": 1, "maxLength": 1024 } },
+        "rotate_minutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+        "rotate_mb": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "max_mb": { "type": "integer", "minimum": 100, "maximum": 1048576 },
+        "retention_days_pcap": { "type": "integer", "minimum": 1, "maximum": 3650 },
+        "retention_days_flows": { "type": "integer", "minimum": 1, "maximum": 3650 }
+      }
+    },
     "rfc3339_or_empty": { "type": "string", "maxLength": 40, "pattern": "^([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9:.]+([Zz]|[+-][0-9]{2}:[0-9]{2}))?$" },
     "hosts": {
       "type": "object",
@@ -111,7 +140,7 @@
     "profile": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "name", "type", "tags", "color", "scope", "killswitch", "dns", "engagement", "hosts", "has_secrets"],
+      "required": ["id", "name", "type", "tags", "color", "scope", "killswitch", "dns", "engagement", "evidence", "hosts", "has_secrets"],
       "properties": {
         "id": { "$ref": "#/$defs/profile_id" },
         "name": { "$ref": "#/$defs/profile_name" },
@@ -122,6 +151,7 @@
         "killswitch": { "$ref": "#/$defs/killswitch" },
         "dns": { "$ref": "#/$defs/dns" },
         "engagement": { "$ref": "#/$defs/engagement" },
+        "evidence": { "$ref": "#/$defs/evidence" },
         "hosts": { "$ref": "#/$defs/hosts" },
         "remote": { "type": ["string", "null"], "maxLength": 300, "description": "First OpenVPN remote \"host port\" or WireGuard Endpoint; never a secret." },
         "has_secrets": { "type": "boolean" }
@@ -307,6 +337,7 @@
         "killswitch": { "$ref": "#/$defs/killswitch_patch" },
         "dns": { "$ref": "#/$defs/dns_patch" },
         "engagement": { "$ref": "#/$defs/engagement_patch" },
+        "evidence": { "$ref": "#/$defs/evidence_patch" },
         "hosts": { "$ref": "#/$defs/hosts" }
       }
     },

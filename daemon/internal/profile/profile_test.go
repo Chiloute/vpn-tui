@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"filippo.io/age"
 	"github.com/Chiloute/vpn-tui/daemon/internal/ovpn"
 )
 
@@ -262,5 +263,54 @@ func TestImportInlineOnlyKeyringRef(t *testing.T) {
 	}
 	if q, err := s.Import("openvpn", "p", "o2", "client\nremote 192.0.2.1 1194\n"); err != nil || q.Secrets.KeyringRef != "" {
 		t.Fatalf("%v %v", q, err)
+	}
+}
+
+func TestEvidenceDefaultsBoundsAndValidation(t *testing.T) {
+	s := newStore(t)
+	p, err := s.Import("wireguard", "w", "w", read(t, "../wg/testdata/client.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Evidence.Enabled || p.Evidence.RotateMinutes != 15 || p.Evidence.RotateMB != 100 || p.Evidence.MaxMB != 10240 ||
+		p.Evidence.RetentionDaysPcap != 30 || p.Evidence.RetentionDaysFlows != 365 {
+		t.Fatalf("defaults: %+v", p.Evidence)
+	}
+	// old profile.toml without [evidence] gets the defaults
+	path := filepath.Join(s.Root, "profiles", "w", "profile.toml")
+	b := read(t, path)
+	b, _, _ = strings.Cut(b, "[evidence]")
+	if err := os.WriteFile(path, []byte(b), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if g, err := s.Get("w"); err != nil || g.Evidence.RotateMB != 100 || g.Evidence.RetentionDaysFlows != 365 {
+		t.Fatalf("old profile: %v %+v", err, g)
+	}
+
+	id, _ := age.GenerateX25519Identity()
+	good := id.Recipient().String()
+	ev := func(f func(e *Evidence)) *Evidence { e := DefaultEvidence(); f(&e); return &e }
+	ks := &Killswitch{Enabled: true}
+	sc := &Scope{CIDRs: []string{"10.0.0.0/8"}, Exclude: []string{}, Learned: []string{}, Forbidden: []string{}}
+	for name, c := range map[string]Update{
+		"no recipient":    {Evidence: ev(func(e *Evidence) { e.Enabled = true }), Killswitch: ks, Scope: sc},
+		"bad recipient":   {Evidence: ev(func(e *Evidence) { e.Recipients = []string{"nope"} })},
+		"17 recipients":   {Evidence: ev(func(e *Evidence) { e.Recipients = make([]string, 17) })},
+		"no killswitch":   {Evidence: ev(func(e *Evidence) { e.Enabled = true; e.Recipients = []string{good} }), Killswitch: &Killswitch{}, Scope: sc},
+		"no scope":        {Evidence: ev(func(e *Evidence) { e.Enabled = true; e.Recipients = []string{good} }), Killswitch: ks},
+		"rotate_minutes0": {Evidence: ev(func(e *Evidence) { e.RotateMinutes = 0 })},
+		"rotate_mb big":   {Evidence: ev(func(e *Evidence) { e.RotateMB = 4097 })},
+		"max_mb small":    {Evidence: ev(func(e *Evidence) { e.MaxMB = 99 })},
+		"pcap days":       {Evidence: ev(func(e *Evidence) { e.RetentionDaysPcap = 3651 })},
+		"flows days":      {Evidence: ev(func(e *Evidence) { e.RetentionDaysFlows = 0 })},
+	} {
+		var iv *InvalidError
+		if _, err := s.Update("w", c); !errors.As(err, &iv) {
+			t.Errorf("%s: want InvalidError, got %v", name, err)
+		}
+	}
+	u := Update{Evidence: ev(func(e *Evidence) { e.Enabled = true; e.Recipients = []string{good} }), Killswitch: ks, Scope: sc}
+	if g, err := s.Update("w", u); err != nil || !g.Evidence.Enabled {
+		t.Fatalf("valid: %v", err)
 	}
 }

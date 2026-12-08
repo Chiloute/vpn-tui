@@ -23,6 +23,7 @@ export type Profile = {
   killswitch: { enabled: boolean; allow_internet: boolean; block_ipv6: boolean; require_scope?: boolean; nat?: boolean };
   dns: { servers: string[]; force: boolean; domains?: string[] };
   engagement?: { not_before: string; not_after: string; record_egress: boolean };
+  evidence?: { enabled: boolean; full_payload: boolean; recipients: string[]; rotate_minutes: number; rotate_mb: number; max_mb: number; retention_days_pcap: number; retention_days_flows: number };
   hosts?: Record<string, string>;
   remote?: string | null;
   has_secrets: boolean;

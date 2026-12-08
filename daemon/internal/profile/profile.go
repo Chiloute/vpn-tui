@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
+	"github.com/Chiloute/vpn-tui/daemon/internal/evidence"
 	"github.com/Chiloute/vpn-tui/daemon/internal/ovpn"
 	"github.com/Chiloute/vpn-tui/daemon/internal/wg"
 )
@@ -71,6 +72,23 @@ type Engagement struct {
 	RecordEgress bool   `toml:"record_egress" json:"record_egress"`
 }
 
+// Evidence configures capture while the profile is armed (see the evidence design spec).
+type Evidence struct {
+	Enabled            bool     `toml:"enabled" json:"enabled"`
+	FullPayload        bool     `toml:"full_payload" json:"full_payload"`
+	Recipients         []string `toml:"recipients" json:"recipients"`
+	RotateMinutes      int      `toml:"rotate_minutes" json:"rotate_minutes"`
+	RotateMB           int      `toml:"rotate_mb" json:"rotate_mb"`
+	MaxMB              int      `toml:"max_mb" json:"max_mb"`
+	RetentionDaysPcap  int      `toml:"retention_days_pcap" json:"retention_days_pcap"`
+	RetentionDaysFlows int      `toml:"retention_days_flows" json:"retention_days_flows"`
+}
+
+// DefaultEvidence is the starting point for new and pre-evidence profiles.
+func DefaultEvidence() Evidence {
+	return Evidence{Recipients: []string{}, RotateMinutes: 15, RotateMB: 100, MaxMB: 10240, RetentionDaysPcap: 30, RetentionDaysFlows: 365}
+}
+
 type DNS struct {
 	Servers []string `toml:"servers" json:"servers"`
 	Force   bool     `toml:"force" json:"force"`
@@ -93,6 +111,7 @@ type Profile struct {
 	DNS        DNS               `toml:"dns"`
 	Secrets    Secrets           `toml:"secrets"`
 	Engagement Engagement        `toml:"engagement"`
+	Evidence   Evidence          `toml:"evidence"`
 	Hosts      map[string]string `toml:"hosts"`
 }
 
@@ -105,6 +124,7 @@ type Update struct {
 	Killswitch *Killswitch
 	DNS        *DNS
 	Engagement *Engagement
+	Evidence   *Evidence
 	Hosts      *map[string]string
 }
 
@@ -215,6 +235,9 @@ func (p *Profile) validate() error {
 	if !t[0].IsZero() && !t[1].IsZero() && !t[0].Before(t[1]) {
 		return invalid("engagement: not_before must be before not_after")
 	}
+	if err := p.validateEvidence(); err != nil {
+		return err
+	}
 	if len(p.Hosts) > 256 {
 		return invalid("too many hosts (max 256)")
 	}
@@ -230,6 +253,41 @@ func (p *Profile) validate() error {
 	case p.Type == TypeOpenVPN && p.Config == "client.ovpn", p.Type == TypeWireGuard && p.Config == "wg.conf":
 	default:
 		return invalid("invalid type/config")
+	}
+	return nil
+}
+
+func (p *Profile) validateEvidence() error {
+	e := p.Evidence
+	for _, b := range []struct {
+		k         string
+		v, lo, hi int
+	}{
+		{"rotate_minutes", e.RotateMinutes, 1, 1440}, {"rotate_mb", e.RotateMB, 1, 4096}, {"max_mb", e.MaxMB, 100, 1048576},
+		{"retention_days_pcap", e.RetentionDaysPcap, 1, 3650}, {"retention_days_flows", e.RetentionDaysFlows, 1, 3650},
+	} {
+		if b.v < b.lo || b.v > b.hi {
+			return invalid("evidence.%s: out of range (%d..%d)", b.k, b.lo, b.hi)
+		}
+	}
+	if len(e.Recipients) > 16 {
+		return invalid("evidence.recipients: too many entries (max 16)")
+	}
+	if len(e.Recipients) > 0 {
+		if _, err := evidence.ParseRecipients(e.Recipients); err != nil {
+			return invalid("evidence.recipients: %v", err)
+		}
+	}
+	if !e.Enabled {
+		return nil
+	}
+	switch {
+	case len(e.Recipients) == 0:
+		return invalid("evidence.enabled requires at least one recipient")
+	case !p.Killswitch.Enabled:
+		return invalid("evidence.enabled requires killswitch.enabled")
+	case len(p.Scope.CIDRs) == 0:
+		return invalid("evidence.enabled requires a non-empty scope.cidrs")
 	}
 	return nil
 }
@@ -295,7 +353,7 @@ func load(d *os.Root) (*Profile, error) {
 	if err != nil {
 		return nil, err
 	}
-	var p Profile
+	p := Profile{Evidence: DefaultEvidence()}
 	if _, err := toml.Decode(string(data), &p); err != nil {
 		return nil, invalid("unreadable profile.toml")
 	}
@@ -383,7 +441,7 @@ func (s *Store) List() ([]*Profile, error) {
 // is derived from the name.
 func (s *Store) Import(typ, name, id, content string) (*Profile, error) {
 	p := &Profile{
-		ID: id, Name: name, Type: typ, Color: DefaultColor,
+		ID: id, Name: name, Type: typ, Color: DefaultColor, Evidence: DefaultEvidence(),
 		Killswitch: Killswitch{Enabled: true, AllowInternet: true, BlockIPv6: true},
 		Tags:       []string{}, Scope: Scope{[]string{}, []string{}, []string{}, []string{}}, DNS: DNS{Servers: []string{}, Domains: []string{}},
 	}
@@ -498,6 +556,9 @@ func (s *Store) Update(id string, u Update) (*Profile, error) {
 	}
 	if u.Engagement != nil {
 		p.Engagement = *u.Engagement
+	}
+	if u.Evidence != nil {
+		p.Evidence = *u.Evidence
 	}
 	if u.Hosts != nil {
 		p.Hosts = *u.Hosts
