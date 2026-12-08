@@ -4,6 +4,7 @@
   stdenvNoCC,
   callPackage,
   makeWrapper,
+  installShellFiles,
   libsecret,
   libnotify,
 }: let
@@ -48,7 +49,7 @@ in {
     inherit version;
     src = root;
     sourceRoot = "source/app"; # the code imports ../../../proto
-    nativeBuildInputs = [bun makeWrapper];
+    nativeBuildInputs = [bun makeWrapper installShellFiles];
     dontConfigure = true;
     # strip/patchelf break compiled bun binaries
     dontStrip = true;
@@ -64,6 +65,9 @@ in {
       mkdir -p $out/bin
       makeWrapper $out/libexec/vpn-tui $out/bin/vpn-tui \
         --prefix PATH : ${lib.makeBinPath [libsecret libnotify]}
+      installShellCompletion --bash --name vpn-tui completions/vpn-tui.bash \
+        --zsh --name _vpn-tui completions/_vpn-tui \
+        --fish --name vpn-tui.fish completions/vpn-tui.fish
     '';
     meta = {
       description = "vpn-tui TUI/CLI client";

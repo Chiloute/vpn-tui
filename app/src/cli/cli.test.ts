@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { main, type IO } from "./index";
+import { main, shq, type IO } from "./index";
 import { call, TransportError } from "../rpc/client";
 
 let dir: string, sock: string, server: Server | undefined;
@@ -429,7 +429,7 @@ test("scope add: normalises, dedups, warns (C9)", async () => {
   await mgmt();
   const r = await run(["scope", "add", "thm", "10.10.1.5/16", "10.10.0.0/16,10.0.0.0/8", "8.0.0.0/7", "0.0.0.0/0", "::/0", "2000::/8", "fd00::/8"]);
   expect(r.code).toBe(0);
-  expect(updates()).toEqual([{ id: "thm", scope: { exclude: [], learned: [], forbidden: ["10.9.0.0/16"], cidrs: ["10.0.0.0/8", "10.10.0.0/16", "8.0.0.0/7", "0.0.0.0/0", "::/0", "2000::/8", "fd00::/8"] } }]);
+  expect(updates()).toEqual([{ id: "thm", scope: { cidrs: ["10.0.0.0/8", "10.10.0.0/16", "8.0.0.0/7", "0.0.0.0/0", "::/0", "2000::/8", "fd00::/8"] } }]);
   expect(r.err).toContain("normalised 10.10.1.5/16 -> 10.10.0.0/16");
   expect(r.err).toContain("8.0.0.0/7 is a public range wider than /8");
   expect(r.err).toContain("0.0.0.0/0 covers the whole internet");
@@ -441,16 +441,16 @@ test("scope add: normalises, dedups, warns (C9)", async () => {
 test("scope rm / set / forbid / -f file and stdin", async () => {
   await mgmt();
   expect((await run(["scope", "rm", "thm", "10.1.2.3/8"])).code).toBe(0);
-  expect(updates().at(-1)).toEqual({ id: "thm", scope: { exclude: [], learned: [], forbidden: ["10.9.0.0/16"], cidrs: [] } });
+  expect(updates().at(-1)).toEqual({ id: "thm", scope: { cidrs: [] } });
   const f = join(dir, "l.txt");
   writeFileSync(f, "# c\n192.168.1.0/24 ; 192.168.2.0/24  # x\n\n10.5.0.0/16,fd00::1\n");
   expect((await run(["scope", "set", "thm", "-f", f])).code).toBe(0);
-  expect(updates().at(-1)).toEqual({ id: "thm", scope: { exclude: [], learned: [], forbidden: ["10.9.0.0/16"], cidrs: ["192.168.1.0/24", "192.168.2.0/24", "10.5.0.0/16", "fd00::1/128"] } });
+  expect(updates().at(-1)).toEqual({ id: "thm", scope: { cidrs: ["192.168.1.0/24", "192.168.2.0/24", "10.5.0.0/16", "fd00::1/128"] } });
   const s = await runIO(["forbid", "add", "thm", "-f", "-"], { stdin: async () => "172.16.0.0/12\n10.9.0.0/16\n" });
   expect(s.code).toBe(0);
-  expect(updates().at(-1)).toEqual({ id: "thm", scope: { cidrs: ["10.0.0.0/8"], exclude: [], learned: [], forbidden: ["10.9.0.0/16", "172.16.0.0/12"] } });
+  expect(updates().at(-1)).toEqual({ id: "thm", scope: { forbidden: ["10.9.0.0/16", "172.16.0.0/12"] } });
   expect((await run(["forbid", "set", "thm", "10.0.0.1"])).code).toBe(0);
-  expect(updates().at(-1)).toEqual({ id: "thm", scope: { cidrs: ["10.0.0.0/8"], exclude: [], learned: [], forbidden: ["10.0.0.1/32"] } });
+  expect(updates().at(-1)).toEqual({ id: "thm", scope: { forbidden: ["10.0.0.1/32"] } });
 });
 
 test("scope: usage / invalid cidr / unknown profile / daemon -32602", async () => {
@@ -491,16 +491,16 @@ test("edit: only provided keys are sent", async () => {
   expect(r.code).toBe(0);
   expect(updates()).toEqual([{
     id: "thm", name: "N", tags: ["a", "b"],
-    killswitch: { enabled: true, allow_internet: false, block_ipv6: false },
+    killswitch: { enabled: true, block_ipv6: false },
     dns: { servers: ["1.1.1.1"], force: false },
-    engagement: { not_before: "", not_after: "", record_egress: false },
+    engagement: { not_after: "" },
   }]);
   await run(["edit", "thm", "--nat", "on", "--require-scope", "off", "--internet", "on", "--color", "base0A", "--record-egress", "on", "--dns-domain", "lab", "--not-before", "2026-01-01T00:00:00Z"]);
   expect(updates().at(-1)).toEqual({
     id: "thm", color: "base0A",
-    killswitch: { enabled: true, allow_internet: true, block_ipv6: true, require_scope: false, nat: true },
-    dns: { servers: [], force: false, domains: ["lab"] },
-    engagement: { not_before: "2026-01-01T00:00:00Z", not_after: "", record_egress: true },
+    killswitch: { allow_internet: true, require_scope: false, nat: true },
+    dns: { domains: ["lab"] },
+    engagement: { not_before: "2026-01-01T00:00:00Z", record_egress: true },
   });
 });
 
@@ -544,4 +544,111 @@ test("rm: confirmation, non-TTY, active refused, keyring failure = warning", asy
   const w = await run(["rm", "thm", "--yes"]);
   expect(w.code).toBe(0);
   expect(w.err).toContain("warning: profile deleted");
+});
+
+// ---- T14: status formats / watch, env, lhost -6, up --otp ----
+const rich = (o = {}) => status("armed", { lhost6: "fd00::2", interface: "tun0", route_leaks: [], ...o });
+
+test("status --format: placeholders, empty values, exit code kept", async () => {
+  await serve(ok(rich()));
+  const r = await run(["status", "--format", "{state}|{profile}|{lhost}|{lhost6}|{iface}|{killswitch}|{leaks}|{x}"]);
+  expect(r).toEqual({ code: 0, out: "armed|thm|10.8.0.2|fd00::2|tun0|on||{x}", err: "" });
+  server!.close();
+  await serve(ok(status("disarmed")));
+  const d = await run(["status", "--format", "[{profile}{lhost}{lhost6}{iface}{leaks}]"]);
+  expect(d.out).toBe("[]");
+  expect(d.code).toBe(1);
+});
+
+test("status --waybar: JSON line, leak class", async () => {
+  await serve(ok(rich()));
+  const a = JSON.parse((await run(["status", "--waybar"])).out);
+  expect(a.class).toBe("armed");
+  expect(a.text).toContain("CONNECTED");
+  expect(a.tooltip).toContain("lhost6: fd00::2");
+  server!.close();
+  await serve(ok(rich({ route_leaks: ["8.8.8.8/32 via eth0"] })));
+  const l = await run(["status", "--waybar"]);
+  expect(l.out).not.toContain("\n");
+  expect(JSON.parse(l.out).class).toBe("leak");
+  expect(JSON.parse(l.out).tooltip).toContain("8.8.8.8/32 via eth0");
+});
+
+test("status --watch: redraws on each event until abort -> 0", async () => {
+  await serve(ok(rich()));
+  const ac = new AbortController();
+  let emit!: (e: any) => void, closed = false;
+  const lines: string[] = [];
+  const p = main(["status", "--watch", "--format", "{state}"], {
+    out: (s) => lines.push(s), err: () => {}, signal: ac.signal,
+    subscribe: (onEvent, o) => ((emit = onEvent), setTimeout(() => o.onOpen?.(), 0), { close: () => (closed = true) }),
+  }, sock);
+  await Bun.sleep(100);
+  emit({});
+  await Bun.sleep(100);
+  ac.abort();
+  expect(await p).toBe(0);
+  expect(lines).toEqual(["armed", "armed"]);
+  expect(closed).toBe(true);
+});
+
+test("status --watch: subscription lost -> 3", async () => {
+  await serve(ok(rich()));
+  const code = await main(["status", "--watch", "--waybar"], { out: () => {}, err: () => {}, subscribe: (_e, o) => (setTimeout(() => o.onClose?.(), 0), { close() {} }) }, sock);
+  expect(code).toBe(3);
+});
+
+test("env: quoted exports, nothing for absent values, 1 without tunnel", async () => {
+  await serve(ok(rich({ lhost6: null })));
+  const r = await run(["env"]);
+  expect(r.code).toBe(0);
+  expect(r.out).toBe(`export LHOST='10.8.0.2'\nexport VPN_IFACE='tun0'\nexport VPN_PROFILE='thm'`);
+  server!.close();
+  await serve(ok(status("disarmed")));
+  const d = await run(["env"]);
+  expect(d).toEqual({ code: 1, out: "", err: "" });
+});
+
+test("shq escapes single quotes", () => {
+  expect(shq("it's $x")).toBe(`'it'\\''s $x'`);
+});
+
+test("lhost -6", async () => {
+  await serve(ok(rich()));
+  expect((await run(["lhost", "-6"])).out).toBe("fd00::2");
+  server!.close();
+  await serve(ok(status("armed")));
+  expect((await run(["lhost", "-6"])).code).toBe(1);
+  expect((await run(["lhost"])).out).toBe("10.8.0.2");
+});
+
+test("up --otp: sent in secrets, never printed; bad otp refused", async () => {
+  fakeTool();
+  writeFileSync(tool, `#!/bin/sh\ncat "${kdir}/store"\n`);
+  writeFileSync(join(kdir, "store"), JSON.stringify({ username: "u", password: "p" }));
+  await lifecycle([prof()]);
+  const r = await run(["up", "thm", "--otp", "123456"]);
+  expect(r.code).toBe(0);
+  expect(JSON.parse(received[1]!).params.secrets).toEqual({ username: "u", password: "p", otp: "123456" });
+  expect(r.out + r.err).not.toContain("123456");
+  expect((await run(["up", "thm", "--otp", "bad otp"])).code).toBe(1);
+});
+
+test("up: OTP required on a TTY -> asks the OTP and retries once", async () => {
+  fakeTool();
+  writeFileSync(tool, `#!/bin/sh\ncat "${kdir}/store"\n`);
+  writeFileSync(join(kdir, "store"), JSON.stringify({ username: "u", password: "p" }));
+  let ups = 0;
+  await serve((req) =>
+    req.method === "list" ? ok({ profiles: [prof()] })(req)
+    : req.method === "up" ? (++ups === 1 ? { jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "OTP required (static-challenge)" } } : ok({ ok: true })(req))
+    : ok(status("armed"))(req));
+  const r = await runIO(["up", "thm"], { isTTY: true, ask: async () => "654321" });
+  expect(r.code).toBe(0);
+  expect(reqs().filter((x) => x.method === "up").map((x) => x.params.secrets.otp)).toEqual([undefined, "654321"]);
+  expect(r.out + r.err).not.toContain("654321");
+  ups = 0;
+  const n = await runIO(["up", "thm"], { isTTY: false });
+  expect(n.code).toBe(1);
+  expect(n.err).toContain("OTP required");
 });

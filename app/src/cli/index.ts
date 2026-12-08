@@ -2,19 +2,20 @@ import { parseArgs } from "node:util";
 import { readFileSync } from "node:fs";
 import { isIPv4, isIPv6 } from "node:net";
 import { basename } from "node:path";
-import { call, RpcError, TransportError } from "../rpc/client";
+import { call, RpcError, subscribe, TransportError, type SubscribeOpts, type RpcEvent } from "../rpc/client";
 import { detectType, extractSecrets, slugify } from "../import";
 import { deleteSecrets, loadSecrets, storeSecrets } from "../keyring";
 import { writeLhost } from "../lhost";
 import { notifyCmd } from "../notify";
 import { version } from "../version";
 
-const USAGE = `Usage: vpn-tui status [--json]
+const USAGE = `Usage: vpn-tui status [--json | --format TEMPLATE | --waybar] [--watch]
+        vpn-tui env   (export LHOST/LHOST6/VPN_IFACE/VPN_PROFILE for eval)
         vpn-tui import <file> [--name NAME] [--id ID]
         vpn-tui list [--json]
-        vpn-tui up <id>
+        vpn-tui up <id> [--otp CODE]
         vpn-tui down
-        vpn-tui lhost
+        vpn-tui lhost [-6]
         vpn-tui logs [--since 24h|7d|30m|DATE_RFC3339] [--json]
         vpn-tui panic-off [--yes]
         vpn-tui scope add|rm|set <id> <cidr...> [-f FILE|-]
@@ -34,6 +35,9 @@ type Status = {
   profile: string | null;
   killswitch: boolean;
   lhost: string | null;
+  lhost6?: string | null;
+  route_leaks?: string[];
+  interface?: string | null;
   reconnect: { attempt: number; max: number };
 };
 
@@ -50,6 +54,24 @@ export function formatStatus(s: Status): string {
   }
 }
 
+/** {state} {profile} {lhost} {lhost6} {iface} {killswitch} {leaks}; absent values -> "". */
+export function formatTemplate(t: string, s: Status): string {
+  const v: Record<string, string> = {
+    state: s.state, profile: s.profile ?? "", lhost: s.lhost ?? "", lhost6: s.lhost6 ?? "", iface: s.interface ?? "",
+    killswitch: s.killswitch ? "on" : "off", leaks: (s.route_leaks ?? []).join(","),
+  };
+  return t.replace(/\{(\w+)\}/g, (m, k: string) => (k in v ? v[k]! : m));
+}
+
+function formatWaybar(s: Status): string {
+  const leaks = s.route_leaks ?? [];
+  const tip = [`state: ${s.state}`, `profile: ${s.profile ?? "-"}`, `lhost: ${s.lhost ?? "-"}`, `lhost6: ${s.lhost6 ?? "-"}`, `iface: ${s.interface ?? "-"}`, `killswitch: ${s.killswitch ? "on" : "off"}`];
+  if (leaks.length) tip.push(`route leaks: ${leaks.join(", ")}`);
+  return JSON.stringify({ text: formatStatus(s), class: leaks.length ? "leak" : s.state, tooltip: tip.join("\n") });
+}
+
+export const shq = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
+
 const EXIT = { armed: 0, disarmed: 1, locked: 2, reconnecting: 2 } as const;
 
 export type IO = {
@@ -58,6 +80,8 @@ export type IO = {
   ask?: (q: string) => Promise<string>;
   isTTY?: boolean;
   stdin?: () => Promise<string>;
+  subscribe?: (onEvent: (e: RpcEvent) => void, opts: SubscribeOpts) => { close(): void }; // status --watch
+  signal?: AbortSignal; // status --watch: abort = clean exit
 };
 
 const UNIT_MS = { m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
@@ -102,6 +126,23 @@ async function defaultAsk(q: string): Promise<string> {
     return await rl.question(q);
   } finally {
     rl.close();
+  }
+}
+
+/** Prompt without echo (TTY): readline output is muted while the answer is typed. */
+async function askSecret(q: string): Promise<string> {
+  const { createInterface } = await import("node:readline/promises");
+  let muted = false;
+  const out = { write: (c: string) => (muted ? true : process.stdout.write(c)), on() { return out; }, once() { return out; }, emit() { return false; } };
+  const rl = createInterface({ input: process.stdin, output: out as any, terminal: true });
+  try {
+    const a = rl.question(q);
+    muted = true;
+    return await a;
+  } finally {
+    muted = false;
+    rl.close();
+    process.stdout.write("\n");
   }
 }
 
@@ -213,7 +254,7 @@ async function statusAfter(done: string, io: IO, socket?: string): Promise<numbe
   return 0;
 }
 
-async function upCmd(id: string, io: IO, socket?: string): Promise<number> {
+async function upCmd(id: string, otp: string | undefined, io: IO, socket?: string): Promise<number> {
   try {
     const { profiles } = (await call("list", undefined, { socket })) as unknown as { profiles: Profile[] };
     const p = profiles.find((x) => x.id === id);
@@ -221,7 +262,12 @@ async function upCmd(id: string, io: IO, socket?: string): Promise<number> {
       io.err(`Unknown profile: ${id}`);
       return 1;
     }
+    if (otp !== undefined && !/^[A-Za-z0-9]{1,32}$/.test(otp)) {
+      io.err("up: --otp: expected 1 to 32 letters or digits");
+      return 1;
+    }
     let params: { id: string; secrets?: unknown } = { id };
+    let base: Record<string, unknown> | undefined;
     if (p.has_secrets) {
       let secrets;
       try {
@@ -234,14 +280,30 @@ async function upCmd(id: string, io: IO, socket?: string): Promise<number> {
         io.err(`secrets not found in the keyring for ${id}: re-import the profile`);
         return 1;
       }
-      params = { id, secrets };
-    }
-    try {
-      await call("up", params, { socket, timeoutMs: 90_000 });
-    } catch (e) {
-      if (!(e instanceof RpcError)) throw e;
-      io.err(`Daemon error (${e.code}): ${e.message}`);
+      base = secrets as Record<string, unknown>;
+      params = { id, secrets: otp ? { ...base, otp } : base };
+    } else if (otp) {
+      io.err(`up: --otp needs stored credentials, ${id} has none`);
       return 1;
+    }
+    for (let retried = otp !== undefined || !base; ; retried = true) {
+      try {
+        await call("up", params, { socket, timeoutMs: 90_000 });
+        break;
+      } catch (e) {
+        if (!(e instanceof RpcError)) throw e;
+        if (!retried && /OTP required|authentication required/i.test(e.message) && (io.isTTY ?? process.stdin.isTTY)) {
+          const code = ((await (io.ask ?? askSecret)("OTP: ")) ?? "").trim();
+          if (/^[A-Za-z0-9]{1,32}$/.test(code)) {
+            params = { id, secrets: { ...base, otp: code } };
+            continue;
+          }
+          io.err("up: invalid OTP");
+          return 1;
+        }
+        io.err(`Daemon error (${e.code}): ${e.message}`);
+        return 1;
+      }
     }
     return statusAfter("", io, socket);
   } catch (e) {
@@ -367,8 +429,7 @@ async function listCmd(cmd: "scope" | "forbid", rest: string[], file: string | u
     if (!p) return 1;
     const cur = (cmd === "scope" ? p.scope.cidrs : p.scope.forbidden) ?? [];
     const next = op === "set" ? input : op === "add" ? [...cur, ...input.filter((x) => !cur.includes(x))] : cur.filter((x) => !input.includes(x));
-    // the current object is spread under the patch: the bundled schema still requires every scope key
-    await call("profile_update", { id, scope: { ...p.scope, [cmd === "scope" ? "cidrs" : "forbidden"]: next } }, { socket });
+    await call("profile_update", { id, scope: { [cmd === "scope" ? "cidrs" : "forbidden"]: next } }, { socket });
     io.out(`${cmd === "scope" ? "scope" : "forbidden"} of ${id}: ${next.join(",") || "-"}`);
     return 0;
   });
@@ -439,12 +500,6 @@ async function editCmd(rest: string[], v: Record<string, any>, io: IO, socket?: 
   for (const k of Object.keys(params)) if (params[k] === undefined) delete params[k];
   if (Object.keys(params).length === 1) return bad("nothing to change, see --help");
   return guarded(io, async () => {
-    if (params.killswitch || params.dns || params.engagement) {
-      // the bundled schema requires the full nested objects: complete the patch from the stored profile (the daemon merges anyway)
-      const { p } = await findProfile(id, io, socket);
-      if (!p) return 1;
-      for (const k of ["killswitch", "dns", "engagement"] as const) if (params[k]) params[k] = { ...(p as any)[k], ...(params[k] as object) };
-    }
     await call("profile_update", params, { socket });
     io.out(`Profile ${id} updated`);
     return 0;
@@ -494,6 +549,11 @@ export async function main(argv: string[], io: IO, socket?: string): Promise<num
       allowPositionals: true,
       options: {
         json: { type: "boolean" },
+        format: { type: "string" },
+        waybar: { type: "boolean" },
+        watch: { type: "boolean" },
+        otp: { type: "string" },
+        ipv6lhost: { type: "boolean", short: "6" },
         help: { type: "boolean", short: "h" },
         version: { type: "boolean", short: "v" },
         name: { type: "string" },
@@ -555,7 +615,7 @@ export async function main(argv: string[], io: IO, socket?: string): Promise<num
       io.err(`up: exactly one profile id is required\n${USAGE}`);
       return 1;
     }
-    return upCmd(rest[0]!, io, socket);
+    return upCmd(rest[0]!, values.otp, io, socket);
   }
   if (cmd === "down" && rest.length === 0) {
     try {
@@ -575,8 +635,20 @@ export async function main(argv: string[], io: IO, socket?: string): Promise<num
   if (cmd === "lhost" && rest.length === 0) {
     try {
       const s = await getStatus(io, socket);
-      if (!s.lhost) return 1;
-      io.out(s.lhost);
+      const a = values.ipv6lhost ? s.lhost6 : s.lhost;
+      if (!a) return 1;
+      io.out(a);
+      return 0;
+    } catch (e) {
+      return rpcFailure(e, io);
+    }
+  }
+  if (cmd === "env" && rest.length === 0) {
+    try {
+      const s = await getStatus(io, socket);
+      if (s.state !== "armed") return 1;
+      const l = [["LHOST", s.lhost], ["LHOST6", s.lhost6], ["VPN_IFACE", s.interface], ["VPN_PROFILE", s.profile]] as const;
+      io.out(l.filter(([, x]) => x).map(([k, x]) => `export ${k}=${shq(x!)}`).join("\n"));
       return 0;
     } catch (e) {
       return rpcFailure(e, io);
@@ -586,11 +658,62 @@ export async function main(argv: string[], io: IO, socket?: string): Promise<num
     io.err(`Unknown command: ${positionals.join(" ")}\n${USAGE}`);
     return 1;
   }
+  const render = (s: Status) =>
+    values.waybar ? formatWaybar(s) : values.format !== undefined ? formatTemplate(values.format, s) : values.json ? JSON.stringify(s) : formatStatus(s);
+  if (values.watch) return watchStatus(render, io, socket);
   try {
     const s = await getStatus(io, socket);
-    io.out(values.json ? JSON.stringify(s) : formatStatus(s));
-    return EXIT[s.state];
+    io.out(render(s));
+    return values.waybar ? 0 : EXIT[s.state];
   } catch (e) {
     return rpcFailure(e, io);
+  }
+}
+
+/** Re-renders the status at start and on every event, until abort (SIGINT/SIGTERM) -> 0; subscription lost -> 3. */
+async function watchStatus(render: (s: Status) => string, io: IO, socket?: string): Promise<number> {
+  const ac = new AbortController();
+  const stop = () => ac.abort();
+  if (!io.signal) for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, stop);
+  const signal = io.signal ?? ac.signal;
+  try {
+    return await new Promise<number>((resolve) => {
+      let h: { close(): void } | undefined, done = false, busy = false, again = false;
+      const finish = (c: number) => {
+        if (done) return;
+        done = true;
+        h?.close();
+        resolve(c);
+      };
+      const refresh = async () => {
+        if (busy) return void (again = true);
+        busy = true;
+        try {
+          do {
+            again = false;
+            io.out(render(await getStatus(io, socket)));
+          } while (again && !done);
+        } catch (e) {
+          try {
+            finish(rpcFailure(e, io));
+          } catch {
+            finish(3);
+          }
+        }
+        busy = false;
+      };
+      if (signal.aborted) return finish(0);
+      signal.addEventListener("abort", () => finish(0), { once: true });
+      h = (io.subscribe ?? subscribe)(() => void refresh(), {
+        socket,
+        onOpen: () => void refresh(),
+        onError: (e) => io.err(`Error: ${e.message}`),
+        onClose: () => finish(3),
+      });
+      if (done) h.close();
+    });
+  } finally {
+    process.removeListener("SIGINT", stop);
+    process.removeListener("SIGTERM", stop);
   }
 }

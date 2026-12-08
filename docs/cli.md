@@ -7,12 +7,13 @@ This page covers the `vpn-tui` subcommands, their exit codes, the `lhost` file, 
 ## `vpn-tui` subcommands
 
 ```text
-vpn-tui status [--json]
+vpn-tui status [--json | --format TEMPLATE | --waybar] [--watch]
+vpn-tui env
 vpn-tui import <file> [--name NAME] [--id ID]
 vpn-tui list [--json]
-vpn-tui up <id>
+vpn-tui up <id> [--otp CODE]
 vpn-tui down
-vpn-tui lhost
+vpn-tui lhost [-6]
 vpn-tui logs [--since 24h|7d|30m|RFC3339_DATE] [--json]
 vpn-tui panic-off [--yes]
 vpn-tui scope add|rm|set <id> <cidr...> [-f FILE|-]
@@ -25,7 +26,7 @@ vpn-tui --version
 vpn-tui --help
 ```
 
-Options are parsed globally: `--json`, `--help` (`-h`), `--version` (`-v`), `--name`, `--id`, `--since`, `--yes`, `--file` (`-f`), `--tag`, `--color`, `--ks`, `--internet`, `--ipv6`, `--require-scope`, `--nat`, `--not-before`, `--not-after`, `--record-egress`, `--dns`, `--dns-domain`, `--dns-force`. An unknown option or command prints the usage on stderr and exits with 1. `--help` prints the usage and exits with 0. `--version` prints the version and exits with 0.
+Options are parsed globally: `--json`, `--format`, `--waybar`, `--watch`, `--otp`, `-6`, `--help` (`-h`), `--version` (`-v`), `--name`, `--id`, `--since`, `--yes`, `--file` (`-f`), `--tag`, `--color`, `--ks`, `--internet`, `--ipv6`, `--require-scope`, `--nat`, `--not-before`, `--not-after`, `--record-egress`, `--dns`, `--dns-domain`, `--dns-force`. An unknown option or command prints the usage on stderr and exits with 1. `--help` prints the usage and exits with 0. `--version` prints the version and exits with 0.
 
 Every command that talks to the daemon uses the socket `/run/vpn-tui/vpn-tuid.sock`, or the one in the `VPN_TUI_SOCKET` environment variable. A request times out after 5 s, except `up` (90 s).
 
@@ -43,9 +44,25 @@ Prints the daemon state on one line.
 
 `--json` prints the raw result of the `status` method (fields: `state`, `profile`, `killswitch`, `lhost`, `scope`, `since`, `reconnect`, `interface`, `rx_bytes`, `tx_bytes`). The exit code does not change.
 
+`--format TEMPLATE` prints the template with `{state}`, `{profile}`, `{lhost}`, `{lhost6}`, `{iface}`, `{killswitch}` (`on`/`off`) and `{leaks}` (route leaks, comma-separated) replaced; absent values become an empty string and the exit code is unchanged.
+
+`--waybar` prints one JSON line `{"text","class","tooltip"}` for a Waybar custom module (`return-type: json`). `class` is the state, or `leak` when route leaks exist. The exit code is 0.
+
+`--watch` prints the status again at start and after every daemon event (`events_subscribe`), in the chosen format (`--json`, `--format`, `--waybar`), until SIGINT or SIGTERM (exit 0). If the subscription is lost it exits with 3.
+
 ```bash
 vpn-tui status
 vpn-tui status --json | jq -r .lhost
+vpn-tui status --format '{profile} {lhost}'
+vpn-tui status --waybar --watch   # waybar: "exec", "return-type": "json"
+```
+
+### `env`
+
+Prints shell exports for `eval`: `export LHOST='…'`, `export LHOST6='…'`, `export VPN_IFACE='…'`, `export VPN_PROFILE='…'` (single-quoted; absent values are skipped). Exit code 1 and no output when there is no tunnel (state other than `armed`), 3 on a daemon error.
+
+```bash
+eval "$(vpn-tui env)"
 ```
 
 ### `import <file>`
@@ -98,12 +115,14 @@ Brings the profile `<id>` up. Exactly one identifier is accepted.
 3. It calls `up` with the identifier and the secrets. The daemon answers once the tunnel is up and the firewall armed.
 4. It prints the same text as `status`. If that last `status` call fails, the profile is up anyway: the command prints a warning on stderr and exits with 0.
 
+`--otp CODE` (1 to 32 letters or digits) is added to the secrets as `secrets.otp`; it needs stored credentials. Without `--otp`, if the daemon answers "OTP required (static-challenge)" and stdin is a terminal, the command asks for the code and retries once. The OTP is never printed.
+
 Bringing up a profile while another one is active switches from one to the other without removing the firewall (see [architecture.md](architecture.md#state-machine)).
 
 | Code | Case |
 | --- | --- |
 | 0 | Profile active. |
-| 1 | Unknown profile, secrets missing from the keyring, unreadable keyring, error returned by `up` (profile already active, connection failed, secrets refused). |
+| 1 | Invalid `--otp`, unknown profile, secrets missing from the keyring, unreadable keyring, error returned by `up` (profile already active, connection failed, secrets refused). |
 | 3 | Daemon unreachable, access denied, RPC error on `list` or `status`. |
 
 ### `down`
@@ -112,12 +131,12 @@ Stops the tunnel and removes the firewall. Prints the resulting state (`○ DISC
 
 ### `lhost`
 
-Prints the IPv4 address of the tunnel (LHOST) on stdout, with no other text.
+Prints the IPv4 address of the tunnel (LHOST) on stdout, with no other text. `lhost -6` prints LHOST6 (IPv6) instead.
 
 | Code | Case |
 | --- | --- |
 | 0 | LHOST printed. |
-| 1 | No LHOST (no tunnel, or tunnel without IPv4). Nothing is printed. |
+| 1 | No LHOST (no tunnel, or tunnel without that address family). Nothing is printed. |
 | 3 | Daemon unreachable, access denied, RPC error. |
 
 ```bash
@@ -352,3 +371,7 @@ sudo vpn-tuid --panic-off
 Oneshot mode for machine boot. If the armed marker exists, the command re-applies the nft lock (state `locked`: the firewall lets `lo` and the VPN endpoints through) and exits. Without a marker it does nothing. If the marker is unreadable, it locks everything (no endpoint allowed) and exits with 1. The tunnel is not brought back up.
 
 The NixOS module runs this command at boot (unit `vpn-tuid-restore-lock`) when `services.vpn-tui.restoreLockOnBoot` is true (default: false).
+
+## Shell completions
+
+`completions/vpn-tui.bash`, `completions/_vpn-tui` (zsh) and `completions/vpn-tui.fish` complete subcommands, options and profile ids (read on the fly with `vpn-tui list --json`). The Nix package installs them under `share/bash-completion`, `share/zsh/site-functions` and `share/fish/vendor_completions.d`.

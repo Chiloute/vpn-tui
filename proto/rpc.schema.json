@@ -62,6 +62,45 @@
         "record_egress": { "type": "boolean" }
       }
     },
+    "scope_patch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cidrs": { "$ref": "#/$defs/cidr_list" },
+        "exclude": { "$ref": "#/$defs/cidr_list" },
+        "learned": { "$ref": "#/$defs/cidr_list" },
+        "forbidden": { "$ref": "#/$defs/cidr_list" }
+      }
+    },
+    "killswitch_patch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "allow_internet": { "type": "boolean" },
+        "block_ipv6": { "type": "boolean" },
+        "require_scope": { "type": "boolean" },
+        "nat": { "type": "boolean" }
+      }
+    },
+    "dns_patch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "servers": { "type": "array", "maxItems": 8, "items": { "type": "string", "maxLength": 45, "pattern": "^[0-9a-fA-F:.]+$" } },
+        "force": { "type": "boolean" },
+        "domains": { "type": "array", "maxItems": 8, "items": { "type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$" } }
+      }
+    },
+    "engagement_patch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "not_before": { "$ref": "#/$defs/rfc3339_or_empty" },
+        "not_after": { "$ref": "#/$defs/rfc3339_or_empty" },
+        "record_egress": { "type": "boolean" }
+      }
+    },
     "rfc3339_or_empty": { "type": "string", "maxLength": 40, "pattern": "^([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9:.]+([Zz]|[+-][0-9]{2}:[0-9]{2}))?$" },
     "hosts": {
       "type": "object",
@@ -253,10 +292,10 @@
         "name": { "$ref": "#/$defs/profile_name" },
         "tags": { "$ref": "#/$defs/tags" },
         "color": { "$ref": "#/$defs/color" },
-        "scope": { "$ref": "#/$defs/scope" },
-        "killswitch": { "$ref": "#/$defs/killswitch" },
-        "dns": { "$ref": "#/$defs/dns" },
-        "engagement": { "$ref": "#/$defs/engagement" },
+        "scope": { "$ref": "#/$defs/scope_patch" },
+        "killswitch": { "$ref": "#/$defs/killswitch_patch" },
+        "dns": { "$ref": "#/$defs/dns_patch" },
+        "engagement": { "$ref": "#/$defs/engagement_patch" },
         "hosts": { "$ref": "#/$defs/hosts" }
       }
     },
