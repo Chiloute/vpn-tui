@@ -15,12 +15,17 @@ vpn-tui down
 vpn-tui lhost
 vpn-tui logs [--since 24h|7d|30m|RFC3339_DATE] [--json]
 vpn-tui panic-off [--yes]
+vpn-tui scope add|rm|set <id> <cidr...> [-f FILE|-]
+vpn-tui forbid add|rm|set <id> <cidr...> [-f FILE|-]
+vpn-tui hosts add <id> <name> <ip> | hosts rm <id> <name> | hosts list <id>
+vpn-tui edit <id> [--name N] [--tag T]... [--color base0X] [--ks on|off] [--internet on|off] [--ipv6 block|allow] [--require-scope on|off] [--nat on|off] [--not-before RFC3339|""] [--not-after RFC3339|""] [--record-egress on|off] [--dns IP]... [--dns-domain D]... [--dns-force on|off]
+vpn-tui rm <id> [--yes]
 vpn-tui notify
 vpn-tui --version
 vpn-tui --help
 ```
 
-Options are parsed globally: `--json`, `--help` (`-h`), `--version` (`-v`), `--name`, `--id`, `--since`, `--yes`. An unknown option or command prints the usage on stderr and exits with 1. `--help` prints the usage and exits with 0. `--version` prints the version and exits with 0.
+Options are parsed globally: `--json`, `--help` (`-h`), `--version` (`-v`), `--name`, `--id`, `--since`, `--yes`, `--file` (`-f`), `--tag`, `--color`, `--ks`, `--internet`, `--ipv6`, `--require-scope`, `--nat`, `--not-before`, `--not-after`, `--record-egress`, `--dns`, `--dns-domain`, `--dns-force`. An unknown option or command prints the usage on stderr and exits with 1. `--help` prints the usage and exits with 0. `--version` prints the version and exits with 0.
 
 Every command that talks to the daemon uses the socket `/run/vpn-tui/vpn-tuid.sock`, or the one in the `VPN_TUI_SOCKET` environment variable. A request times out after 5 s, except `up` (90 s).
 
@@ -152,6 +157,62 @@ Without `--yes`, the command asks you to type `yes`. Any other answer cancels. O
 | 1 | No terminal and no `--yes`, or confirmation refused. |
 | 3 | Daemon unreachable or RPC error. The command then reminds you of `vpn-tuid --panic-off` (root) and `nft delete table inet vpn_tui`. |
 
+### `scope` and `forbid`
+
+`scope` edits the allowed CIDRs of a profile, `forbid` its forbidden CIDRs (`scope.forbidden`). The command reads the current list from the daemon, applies the operation and sends the result with `profile_update`.
+
+| Operation | Effect |
+| --- | --- |
+| `add` | Adds the CIDRs to the list. |
+| `rm` | Removes them. |
+| `set` | Replaces the list. |
+
+CIDRs are separated by spaces, `,` or `;`. `-f FILE` reads more from a file (one entry per line, `#` starts a comment, same separators); `-f -` reads stdin. At least one CIDR is required. A bare IP means `/32` or `/128`. Host bits are masked and reported on stderr (`normalised 10.10.1.5/16 -> 10.10.0.0/16`). Duplicates are dropped.
+
+Warnings on stderr (the change is still applied): `0.0.0.0/0` or `::/0`, and any public range wider than `/8` (IPv4) or `/16` (IPv6). RFC 1918, CGNAT, ULA, loopback and link-local ranges never warn.
+
+| Code | Case |
+| --- | --- |
+| 0 | List updated. |
+| 1 | Bad usage, invalid CIDR, unreadable file, unknown profile, parameters rejected by the daemon (`-32602`, `-32006`, `-32005`). |
+| 3 | Daemon unreachable, access denied, other RPC error. |
+
+### `hosts`
+
+Manages the name-to-IP map of a profile. `hosts add <id> <name> <ip>` adds or replaces an entry, `hosts rm <id> <name>` removes one (exit 1 if absent), `hosts list <id>` prints `name  ip` lines. The complete map is sent on every change. Exit codes as for `scope`.
+
+### `edit`
+
+Changes profile settings. Only the options given are sent; the others are left as they are. At least one option is required.
+
+| Option | Field |
+| --- | --- |
+| `--name N` | Display name. |
+| `--tag T` (repeatable) | Tags, replacing the previous ones. |
+| `--color base0X` | Theme colour. |
+| `--ks on\|off` | `killswitch.enabled`. |
+| `--internet on\|off` | `killswitch.allow_internet`. |
+| `--ipv6 block\|allow` | `killswitch.block_ipv6`. |
+| `--require-scope on\|off` | `killswitch.require_scope`. |
+| `--nat on\|off` | `killswitch.nat`. |
+| `--not-before`, `--not-after` | Engagement window, RFC 3339 or `""` to clear. |
+| `--record-egress on\|off` | `engagement.record_egress`. |
+| `--dns IP` (repeatable) | DNS servers, replacing the previous ones. |
+| `--dns-domain D` (repeatable) | DNS domains, replacing the previous ones. |
+| `--dns-force on\|off` | `dns.force`. |
+
+Exit codes as for `scope` (invalid option values give 1 before any request).
+
+### `rm`
+
+`vpn-tui rm <id> [--yes]` deletes a profile, then its keyring secrets. Without `--yes` it asks you to type `yes` (and refuses when stdin is not a terminal). It refuses to delete the active profile (run `down` first). A keyring failure after the deletion is a warning on stderr; the exit code stays 0.
+
+| Code | Case |
+| --- | --- |
+| 0 | Profile deleted. |
+| 1 | Unknown or active profile, no terminal and no `--yes`, confirmation refused, parameters rejected by the daemon. |
+| 3 | Daemon unreachable, access denied, other RPC error. |
+
 ### `notify`
 
 See [Desktop notifications](#desktop-notifications-vpn-tui-notify).
@@ -161,7 +222,7 @@ See [Desktop notifications](#desktop-notifications-vpn-tui-notify).
 | Code | Meaning |
 | --- | --- |
 | 0 | Success (for `status`: state `armed`). |
-| 1 | Usage or local error; for `status`: state `disarmed`; for `lhost`: no LHOST. |
+| 1 | Usage, validation or local error, unknown or active profile, daemon error `-32602`, `-32005` or `-32006` (profile commands); for `status`: state `disarmed`; for `lhost`: no LHOST. |
 | 2 | `status` only: state `locked` or `reconnecting`. |
 | 3 | Daemon unreachable, timeout, response outside the contract, or RPC error (access denied `-32001` included). |
 

@@ -414,3 +414,134 @@ test("panic-off: daemon unreachable -> 3 + fallback", async () => {
   expect(r.code).toBe(3);
   expect(r.err).toContain("last resort (root): vpn-tuid --panic-off, or nft delete table inet vpn_tui");
 });
+
+// ---- scope / forbid / hosts / edit / rm ----
+const reqs = () => received.map((r) => JSON.parse(r));
+const pm = (extra = {}) =>
+  prof({ scope: { cidrs: ["10.0.0.0/8"], exclude: [], learned: [], forbidden: ["10.9.0.0/16"] }, hosts: { a: "1.1.1.1" }, ...extra });
+function mgmt(st = status("disarmed"), p: unknown = pm()) {
+  return serve((req) =>
+    ({ jsonrpc: "2.0", id: req.id, result: req.method === "list" ? { profiles: [p] } : req.method === "status" ? st : req.method === "profile_delete" ? { ok: true } : p }));
+}
+const updates = () => reqs().filter((r) => r.method === "profile_update").map((r) => r.params);
+
+test("scope add: normalises, dedups, warns (C9)", async () => {
+  await mgmt();
+  const r = await run(["scope", "add", "thm", "10.10.1.5/16", "10.10.0.0/16,10.0.0.0/8", "8.0.0.0/7", "0.0.0.0/0", "::/0", "2000::/8", "fd00::/8"]);
+  expect(r.code).toBe(0);
+  expect(updates()).toEqual([{ id: "thm", scope: { exclude: [], learned: [], forbidden: ["10.9.0.0/16"], cidrs: ["10.0.0.0/8", "10.10.0.0/16", "8.0.0.0/7", "0.0.0.0/0", "::/0", "2000::/8", "fd00::/8"] } }]);
+  expect(r.err).toContain("normalised 10.10.1.5/16 -> 10.10.0.0/16");
+  expect(r.err).toContain("8.0.0.0/7 is a public range wider than /8");
+  expect(r.err).toContain("0.0.0.0/0 covers the whole internet");
+  expect(r.err).toContain("::/0 covers the whole internet");
+  expect(r.err).toContain("2000::/8 is a public range wider than /16");
+  expect(r.err).not.toContain("fd00::/8");
+});
+
+test("scope rm / set / forbid / -f file and stdin", async () => {
+  await mgmt();
+  expect((await run(["scope", "rm", "thm", "10.1.2.3/8"])).code).toBe(0);
+  expect(updates().at(-1)).toEqual({ id: "thm", scope: { exclude: [], learned: [], forbidden: ["10.9.0.0/16"], cidrs: [] } });
+  const f = join(dir, "l.txt");
+  writeFileSync(f, "# c\n192.168.1.0/24 ; 192.168.2.0/24  # x\n\n10.5.0.0/16,fd00::1\n");
+  expect((await run(["scope", "set", "thm", "-f", f])).code).toBe(0);
+  expect(updates().at(-1)).toEqual({ id: "thm", scope: { exclude: [], learned: [], forbidden: ["10.9.0.0/16"], cidrs: ["192.168.1.0/24", "192.168.2.0/24", "10.5.0.0/16", "fd00::1/128"] } });
+  const s = await runIO(["forbid", "add", "thm", "-f", "-"], { stdin: async () => "172.16.0.0/12\n10.9.0.0/16\n" });
+  expect(s.code).toBe(0);
+  expect(updates().at(-1)).toEqual({ id: "thm", scope: { cidrs: ["10.0.0.0/8"], exclude: [], learned: [], forbidden: ["10.9.0.0/16", "172.16.0.0/12"] } });
+  expect((await run(["forbid", "set", "thm", "10.0.0.1"])).code).toBe(0);
+  expect(updates().at(-1)).toEqual({ id: "thm", scope: { cidrs: ["10.0.0.0/8"], exclude: [], learned: [], forbidden: ["10.0.0.1/32"] } });
+});
+
+test("scope: usage / invalid cidr / unknown profile / daemon -32602", async () => {
+  await mgmt();
+  const n = received.length;
+  expect((await run(["scope", "add", "thm"])).code).toBe(1);
+  expect((await run(["scope", "add", "thm", "10.0.0.0/33"])).code).toBe(1);
+  expect((await run(["scope", "zap", "thm", "10.0.0.0/8"])).code).toBe(1);
+  const u = await run(["scope", "add", "nope", "10.0.0.0/8"]);
+  expect(u.code).toBe(1);
+  expect(u.err).toContain("Unknown profile");
+  expect(updates()).toEqual([]);
+  expect(received.length).toBe(n + 1);
+  server!.close();
+  await serve((req) => (req.method === "list" ? { jsonrpc: "2.0", id: req.id, result: { profiles: [pm()] } } : { jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "bad" } }));
+  expect((await run(["scope", "add", "thm", "10.1.0.0/16"])).code).toBe(1);
+});
+
+test("scope: transport error -> 3", async () => {
+  expect((await run(["scope", "add", "thm", "10.0.0.0/8"])).code).toBe(3);
+});
+
+test("hosts add / rm / list", async () => {
+  await mgmt();
+  expect((await run(["hosts", "add", "thm", "B.lab", "2.2.2.2"])).code).toBe(0);
+  expect(updates().at(-1)).toEqual({ id: "thm", hosts: { a: "1.1.1.1", "b.lab": "2.2.2.2" } });
+  expect((await run(["hosts", "rm", "thm", "a"])).code).toBe(0);
+  expect(updates().at(-1)).toEqual({ id: "thm", hosts: {} });
+  expect((await run(["hosts", "rm", "thm", "zz"])).code).toBe(1);
+  const l = await run(["hosts", "list", "thm"]);
+  expect(l.out).toBe("a  1.1.1.1");
+  expect((await run(["hosts", "add", "thm", "x"])).code).toBe(1);
+});
+
+test("edit: only provided keys are sent", async () => {
+  await mgmt();
+  const r = await run(["edit", "thm", "--name", "N", "--tag", "a", "--tag", "b", "--ks", "on", "--ipv6", "allow", "--dns", "1.1.1.1", "--dns-force", "off", "--not-after", ""]);
+  expect(r.code).toBe(0);
+  expect(updates()).toEqual([{
+    id: "thm", name: "N", tags: ["a", "b"],
+    killswitch: { enabled: true, allow_internet: false, block_ipv6: false },
+    dns: { servers: ["1.1.1.1"], force: false },
+    engagement: { not_before: "", not_after: "", record_egress: false },
+  }]);
+  await run(["edit", "thm", "--nat", "on", "--require-scope", "off", "--internet", "on", "--color", "base0A", "--record-egress", "on", "--dns-domain", "lab", "--not-before", "2026-01-01T00:00:00Z"]);
+  expect(updates().at(-1)).toEqual({
+    id: "thm", color: "base0A",
+    killswitch: { enabled: true, allow_internet: true, block_ipv6: true, require_scope: false, nat: true },
+    dns: { servers: [], force: false, domains: ["lab"] },
+    engagement: { not_before: "2026-01-01T00:00:00Z", not_after: "", record_egress: true },
+  });
+});
+
+test("edit: validation errors send nothing", async () => {
+  await mgmt();
+  for (const a of [["--ks", "yes"], ["--ipv6", "x"], ["--color", "red"], ["--not-before", "tomorrow"], []]) {
+    expect((await run(["edit", "thm", ...a])).code).toBe(1);
+  }
+  expect((await run(["edit"])).code).toBe(1);
+  expect(received).toEqual([]);
+});
+
+test("rm: --yes deletes profile and keyring secrets", async () => {
+  fakeTool();
+  writeFileSync(join(kdir, "store"), "{}");
+  await mgmt();
+  const r = await run(["rm", "thm", "--yes"]);
+  expect(r.code).toBe(0);
+  expect(reqs().map((x) => x.method)).toEqual(["list", "status", "profile_delete"]);
+  expect(existsSync(join(kdir, "store"))).toBe(false);
+});
+
+test("rm: confirmation, non-TTY, active refused, keyring failure = warning", async () => {
+  fakeTool(false);
+  await mgmt();
+  expect((await runIO(["rm", "thm"], { isTTY: false })).code).toBe(1);
+  expect((await runIO(["rm", "thm"], { isTTY: true, ask: async () => "no" })).code).toBe(1);
+  expect(reqs().some((x) => x.method === "profile_delete")).toBe(false);
+  expect((await runIO(["rm", "thm"], { isTTY: true, ask: async () => "yes" })).code).toBe(0);
+  server!.close();
+  received.length = 0;
+  await mgmt(status("armed"));
+  const a = await run(["rm", "thm", "--yes"]);
+  expect(a.code).toBe(1);
+  expect(a.err).toContain("active");
+  expect(reqs().some((x) => x.method === "profile_delete")).toBe(false);
+  server!.close();
+  received.length = 0;
+  process.env.VPN_TUI_SECRET_TOOL = join(dir, "missing-tool");
+  await mgmt();
+  const w = await run(["rm", "thm", "--yes"]);
+  expect(w.code).toBe(0);
+  expect(w.err).toContain("warning: profile deleted");
+});

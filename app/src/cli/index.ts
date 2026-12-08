@@ -1,5 +1,6 @@
 import { parseArgs } from "node:util";
 import { readFileSync } from "node:fs";
+import { isIPv4, isIPv6 } from "node:net";
 import { basename } from "node:path";
 import { call, RpcError, TransportError } from "../rpc/client";
 import { detectType, extractSecrets, slugify } from "../import";
@@ -16,6 +17,14 @@ const USAGE = `Usage: vpn-tui status [--json]
         vpn-tui lhost
         vpn-tui logs [--since 24h|7d|30m|DATE_RFC3339] [--json]
         vpn-tui panic-off [--yes]
+        vpn-tui scope add|rm|set <id> <cidr...> [-f FILE|-]
+        vpn-tui forbid add|rm|set <id> <cidr...> [-f FILE|-]
+        vpn-tui hosts add <id> <name> <ip> | hosts rm <id> <name> | hosts list <id>
+        vpn-tui edit <id> [--name N] [--tag T]... [--color base0X] [--ks on|off] [--internet on|off]
+                    [--ipv6 block|allow] [--require-scope on|off] [--nat on|off]
+                    [--not-before RFC3339|""] [--not-after RFC3339|""] [--record-egress on|off]
+                    [--dns IP]... [--dns-domain D]... [--dns-force on|off]
+        vpn-tui rm <id> [--yes]
         vpn-tui notify   (subscribes to events, sends notify-send notifications, updates LHOST)
         vpn-tui --version
         vpn-tui --help`;
@@ -48,6 +57,7 @@ export type IO = {
   err: (s: string) => void;
   ask?: (q: string) => Promise<string>;
   isTTY?: boolean;
+  stdin?: () => Promise<string>;
 };
 
 const UNIT_MS = { m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
@@ -239,6 +249,243 @@ async function upCmd(id: string, io: IO, socket?: string): Promise<number> {
   }
 }
 
+// ---- profile management: scope / forbid / hosts / edit / rm ----
+
+type Cidr = { v: 4 | 6; a: bigint; len: number };
+
+function parseAddr(s: string): { v: 4 | 6; a: bigint } | null {
+  if (isIPv4(s)) return { v: 4, a: s.split(".").reduce((x, o) => (x << 8n) | BigInt(o), 0n) };
+  if (!isIPv6(s) || s.includes(".") || s.includes("%")) return null; // shortcut: no IPv4-mapped notation
+  const [h, t] = s.split("::");
+  const g = (x: string | undefined) => (x ? x.split(":") : []);
+  const parts = s.includes("::") ? [...g(h), ...Array(8 - g(h).length - g(t).length).fill("0"), ...g(t)] : g(s);
+  return { v: 6, a: parts.reduce((x, p) => (x << 16n) | BigInt("0x" + p), 0n) };
+}
+
+function parseCidr(s: string): Cidr | null {
+  const [ip, l, ...x] = s.split("/");
+  const p = parseAddr(ip!);
+  if (!p || x.length || (l !== undefined && !/^\d{1,3}$/.test(l))) return null;
+  const bits = p.v === 4 ? 32 : 128;
+  const len = l === undefined ? bits : Number(l);
+  if (len > bits) return null;
+  return { v: p.v, len, a: (p.a >> BigInt(bits - len)) << BigInt(bits - len) };
+}
+
+function fmtCidr(c: Cidr): string {
+  if (c.v === 4) return `${[24n, 16n, 8n, 0n].map((n) => (c.a >> n) & 255n).join(".")}/${c.len}`;
+  const g = Array.from({ length: 8 }, (_, i) => ((c.a >> BigInt(112 - 16 * i)) & 0xffffn).toString(16));
+  let best = [0, 0], i = 0; // longest zero run (>= 2) is compressed
+  while (i < 8) {
+    let j = i;
+    while (j < 8 && g[j] === "0") j++;
+    if (j - i > best[1]! - best[0]!) best = [i, j];
+    i = Math.max(j, i + 1);
+  }
+  const txt = best[1]! - best[0]! >= 2 ? `${g.slice(0, best[0]).join(":")}::${g.slice(best[1]).join(":")}` : g.join(":");
+  return `${txt}/${c.len}`;
+}
+
+const PRIVATE = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "fc00::/7", "::1/128", "fe80::/10"].map((x) => parseCidr(x)!);
+const within = (c: Cidr, p: Cidr) => c.v === p.v && c.len >= p.len && (c.a >> BigInt((c.v === 4 ? 32 : 128) - p.len)) === (p.a >> BigInt((c.v === 4 ? 32 : 128) - p.len));
+
+function scopeWarning(c: Cidr, txt: string): string | null {
+  if (c.len === 0) return `warning: ${txt} covers the whole internet`;
+  if (PRIVATE.some((p) => within(c, p))) return null;
+  if (c.len < (c.v === 4 ? 8 : 16)) return `warning: ${txt} is a public range wider than /${c.v === 4 ? 8 : 16}`;
+  return null;
+}
+
+const tokens = (text: string) =>
+  text.split("\n").flatMap((l) => l.replace(/#.*/, "").split(/[,;\s]+/)).filter(Boolean);
+
+async function readStdin(): Promise<string> {
+  return new Response(Bun.stdin.stream()).text();
+}
+
+type FullProfile = Profile & {
+  scope: { cidrs: string[]; forbidden?: string[] };
+  hosts?: Record<string, string>;
+};
+
+/** Runs fn after mapping daemon errors: validation / unknown -> 1, the rest -> 3. */
+async function guarded(io: IO, fn: () => Promise<number>): Promise<number> {
+  try {
+    return await fn();
+  } catch (e) {
+    if (e instanceof RpcError && (e.code === -32602 || e.code === -32006 || e.code === -32005)) {
+      io.err(e.message);
+      return 1;
+    }
+    return rpcFailure(e, io);
+  }
+}
+
+async function findProfile(id: string, io: IO, socket?: string): Promise<{ p?: FullProfile }> {
+  const { profiles } = (await call("list", undefined, { socket })) as unknown as { profiles: FullProfile[] };
+  const p = profiles.find((x) => x.id === id);
+  if (!p) io.err(`Unknown profile: ${id}`);
+  return { p };
+}
+
+async function listCmd(cmd: "scope" | "forbid", rest: string[], file: string | undefined, io: IO, socket?: string): Promise<number> {
+  const [op, id, ...args] = rest;
+  if (!["add", "rm", "set"].includes(op ?? "") || !id) {
+    io.err(`${cmd}: expected add|rm|set <id> <cidr...> [-f FILE|-]\n${USAGE}`);
+    return 1;
+  }
+  let raw = args.flatMap((a) => tokens(a));
+  if (file !== undefined) {
+    try {
+      raw = raw.concat(tokens(file === "-" ? await (io.stdin ?? readStdin)() : readFileSync(file, "utf8")));
+    } catch (e) {
+      io.err(`${cmd}: cannot read ${file}: ${(e as Error).message}`);
+      return 1;
+    }
+  }
+  if (raw.length === 0) {
+    io.err(`${cmd} ${op}: at least one CIDR is required`);
+    return 1;
+  }
+  const input: string[] = [];
+  for (const t of raw) {
+    const c = parseCidr(t);
+    if (!c) {
+      io.err(`${cmd}: invalid CIDR: ${t}`);
+      return 1;
+    }
+    const n = fmtCidr(c);
+    if (n !== t) io.err(`normalised ${t} -> ${n}`);
+    if (op !== "rm") {
+      const w = scopeWarning(c, n);
+      if (w) io.err(w);
+    }
+    if (!input.includes(n)) input.push(n);
+  }
+  return guarded(io, async () => {
+    const { p } = await findProfile(id, io, socket);
+    if (!p) return 1;
+    const cur = (cmd === "scope" ? p.scope.cidrs : p.scope.forbidden) ?? [];
+    const next = op === "set" ? input : op === "add" ? [...cur, ...input.filter((x) => !cur.includes(x))] : cur.filter((x) => !input.includes(x));
+    // the current object is spread under the patch: the bundled schema still requires every scope key
+    await call("profile_update", { id, scope: { ...p.scope, [cmd === "scope" ? "cidrs" : "forbidden"]: next } }, { socket });
+    io.out(`${cmd === "scope" ? "scope" : "forbidden"} of ${id}: ${next.join(",") || "-"}`);
+    return 0;
+  });
+}
+
+async function hostsCmd(rest: string[], io: IO, socket?: string): Promise<number> {
+  const [op, id, name, ip, ...extra] = rest;
+  const need = op === "add" ? 4 : op === "rm" ? 3 : 2;
+  if (!["add", "rm", "list"].includes(op ?? "") || rest.length !== need || extra.length) {
+    io.err(`hosts: expected add <id> <name> <ip> | rm <id> <name> | list <id>\n${USAGE}`);
+    return 1;
+  }
+  return guarded(io, async () => {
+    const { p } = await findProfile(id!, io, socket);
+    if (!p) return 1;
+    const hosts = { ...(p.hosts ?? {}) };
+    if (op === "list") {
+      io.out(Object.entries(hosts).map(([n, a]) => `${n}  ${a}`).join("\n") || "No hosts");
+      return 0;
+    }
+    if (op === "add") hosts[name!.toLowerCase()] = ip!;
+    else if (hosts[name!.toLowerCase()] === undefined) {
+      io.err(`hosts: ${name} is not defined for ${id}`);
+      return 1;
+    } else delete hosts[name!.toLowerCase()];
+    await call("profile_update", { id, hosts }, { socket });
+    io.out(op === "add" ? `${name} -> ${ip}` : `${name} removed`);
+    return 0;
+  });
+}
+
+const onOff = (v: string | undefined, flag: string): boolean | undefined | Error =>
+  v === undefined ? undefined : v === "on" ? true : v === "off" ? false : new Error(`--${flag}: expected on|off`);
+const RFC3339 = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/i;
+
+async function editCmd(rest: string[], v: Record<string, any>, io: IO, socket?: string): Promise<number> {
+  if (rest.length !== 1) {
+    io.err(`edit: exactly one profile id is required\n${USAGE}`);
+    return 1;
+  }
+  const id = rest[0]!;
+  const bad = (m: string) => (io.err(`edit: ${m}`), 1);
+  const bools: Record<string, boolean | undefined> = {};
+  for (const f of ["ks", "internet", "require-scope", "nat", "record-egress", "dns-force"]) {
+    const b = onOff(v[f], f);
+    if (b instanceof Error) return bad(b.message);
+    bools[f] = b;
+  }
+  if (v.ipv6 !== undefined && v.ipv6 !== "block" && v.ipv6 !== "allow") return bad("--ipv6: expected block|allow");
+  if (v.color !== undefined && !/^base0[0-9A-F]$/.test(v.color)) return bad("--color: expected base00..base0F");
+  for (const f of ["not-before", "not-after"]) if (v[f] !== undefined && v[f] !== "" && !RFC3339.test(v[f])) return bad(`--${f}: expected RFC 3339 or ""`);
+  const obj = (o: Record<string, unknown>) => {
+    const e = Object.entries(o).filter(([, x]) => x !== undefined);
+    return e.length ? Object.fromEntries(e) : undefined;
+  };
+  const params: Record<string, unknown> = {
+    id,
+    name: v.name,
+    tags: v.tag,
+    color: v.color,
+    killswitch: obj({
+      enabled: bools.ks, allow_internet: bools.internet, require_scope: bools["require-scope"], nat: bools.nat,
+      block_ipv6: v.ipv6 === undefined ? undefined : v.ipv6 === "block",
+    }),
+    dns: obj({ servers: v.dns, domains: v["dns-domain"], force: bools["dns-force"] }),
+    engagement: obj({ not_before: v["not-before"], not_after: v["not-after"], record_egress: bools["record-egress"] }),
+  };
+  for (const k of Object.keys(params)) if (params[k] === undefined) delete params[k];
+  if (Object.keys(params).length === 1) return bad("nothing to change, see --help");
+  return guarded(io, async () => {
+    if (params.killswitch || params.dns || params.engagement) {
+      // the bundled schema requires the full nested objects: complete the patch from the stored profile (the daemon merges anyway)
+      const { p } = await findProfile(id, io, socket);
+      if (!p) return 1;
+      for (const k of ["killswitch", "dns", "engagement"] as const) if (params[k]) params[k] = { ...(p as any)[k], ...(params[k] as object) };
+    }
+    await call("profile_update", params, { socket });
+    io.out(`Profile ${id} updated`);
+    return 0;
+  });
+}
+
+async function rmCmd(rest: string[], yes: boolean, io: IO, socket?: string): Promise<number> {
+  if (rest.length !== 1) {
+    io.err(`rm: exactly one profile id is required\n${USAGE}`);
+    return 1;
+  }
+  const id = rest[0]!;
+  return guarded(io, async () => {
+    const { p } = await findProfile(id, io, socket);
+    if (!p) return 1;
+    const st = (await call("status", undefined, { socket })) as unknown as Status;
+    if (st.state !== "disarmed" && st.profile === id) {
+      io.err(`rm: profile ${id} is active, run "vpn-tui down" first`);
+      return 1;
+    }
+    if (!yes) {
+      if (!(io.isTTY ?? process.stdin.isTTY)) {
+        io.err("rm: cannot confirm, use --yes when non-interactive");
+        return 1;
+      }
+      if ((await (io.ask ?? defaultAsk)(`Delete profile "${id}" and its keyring secrets? Type "yes": `)) !== "yes") {
+        io.err("Cancelled");
+        return 1;
+      }
+    }
+    await call("profile_delete", { id }, { socket });
+    try {
+      await deleteSecrets(id);
+    } catch (e) {
+      io.err(`warning: profile deleted, but the keyring could not be cleaned: ${(e as Error).message}`);
+    }
+    io.out(`Profile ${id} deleted`);
+    return 0;
+  });
+}
+
 export async function main(argv: string[], io: IO, socket?: string): Promise<number> {
   let parsed;
   try {
@@ -253,6 +500,20 @@ export async function main(argv: string[], io: IO, socket?: string): Promise<num
         id: { type: "string" },
         since: { type: "string" },
         yes: { type: "boolean" },
+        file: { type: "string", short: "f" },
+        tag: { type: "string", multiple: true },
+        color: { type: "string" },
+        ks: { type: "string" },
+        internet: { type: "string" },
+        ipv6: { type: "string" },
+        "require-scope": { type: "string" },
+        nat: { type: "string" },
+        "not-before": { type: "string" },
+        "not-after": { type: "string" },
+        "record-egress": { type: "string" },
+        dns: { type: "string", multiple: true },
+        "dns-domain": { type: "string", multiple: true },
+        "dns-force": { type: "string" },
       },
     });
   } catch (e) {
@@ -304,6 +565,10 @@ export async function main(argv: string[], io: IO, socket?: string): Promise<num
       return rpcFailure(e, io);
     }
   }
+  if (cmd === "scope" || cmd === "forbid") return listCmd(cmd, rest, values.file, io, socket);
+  if (cmd === "hosts") return hostsCmd(rest, io, socket);
+  if (cmd === "edit") return editCmd(rest, values, io, socket);
+  if (cmd === "rm") return rmCmd(rest, !!values.yes, io, socket);
   if (cmd === "notify" && rest.length === 0) return notifyCmd(socket);
   if (cmd === "logs" && rest.length === 0) return logsCmd(values.since ?? "24h", !!values.json, io, socket);
   if (cmd === "panic-off" && rest.length === 0) return panicOffCmd(!!values.yes, io, socket);
