@@ -245,8 +245,11 @@ in
           client.succeed("grep -qF ${ovpnPass} /home/alice/.fake-keyring/ovpn")
           for secret in [wgkey, "${ovpnPass}", "${ovpnUser}"]:
               client.fail("grep -rF -e " + shlex.quote(secret) + " /var/lib/vpn-tui /run/vpn-tui /var/cache/vpn-tui")
-          client.succeed("test -z \"$(find /var/lib/vpn-tui -type d ! -perm 700)\"")
-          client.succeed("test -z \"$(find /var/lib/vpn-tui -type f ! -perm 600)\"")
+          client.succeed("test \"$(stat -c '%A %U %G' /var/lib/vpn-tui)\" = 'drwx--x--- root vpn-tui'")
+          client.succeed("test \"$(stat -c '%a %U %G' /var/lib/vpn-tui/evidence)\" = '2750 root vpn-tui'")
+          client.succeed("test -z \"$(find /var/lib/vpn-tui -mindepth 1 -type d ! -path /var/lib/vpn-tui/evidence ! -path '/var/lib/vpn-tui/evidence/*' ! -perm 700)\"")
+          client.succeed("test -z \"$(find /var/lib/vpn-tui -path /var/lib/vpn-tui/evidence -prune -o -type f ! -perm 600 -print)\"")
+          client.succeed("test \"$(sysctl -n net.netfilter.nf_conntrack_acct 2>/dev/null || echo 0)\" != 1")
           client.succeed("test -n \"$(find /var/lib/vpn-tui/profiles -type f)\"")
           client.succeed("printf 'client\\ndev tun\\nremote %s 1194\\nup /bin/sh\\n' > /tmp/bad.ovpn; chmod 644 /tmp/bad.ovpn" % SRV)
           rc, out = vt("import /tmp/bad.ovpn --id bad")
