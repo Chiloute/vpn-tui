@@ -81,6 +81,7 @@ var dangerous = map[string]string{
 	"tls-crypt":             reasonFile,
 	"tls-crypt-v2":          reasonFile,
 	"askpass":               reasonFile,
+	"pkcs12":                reasonFile,
 }
 
 var dangerousPrefix = map[string]string{
@@ -155,6 +156,120 @@ var allowed = map[string]argSpec{
 	"connect-retry":    func(a []string) string { return ints(a, 1, 2) },
 	"redirect-gateway": redirectGW,
 	"route":            routeArgs,
+
+	"tun-mtu":        func(a []string) string { return one(a, inRange, 576, 9000) },
+	"fragment":       func(a []string) string { return one(a, inRangeOrZero, 576, 9000) },
+	"float":          none,
+	"sndbuf":         func(a []string) string { return one(a, inRange, 0, 16777216) },
+	"rcvbuf":         func(a []string) string { return one(a, inRange, 0, 16777216) },
+	"lport":          func(a []string) string { return one(a, inRange, 1, 65535) },
+	"route-metric":   func(a []string) string { return one(a, inRange, 0, 65535) },
+	"push-peer-info": none,
+	"remote-cert-ku": remoteCertKU,
+	"pull-filter":    pullFilter,
+	"http-proxy":     func(a []string) string { return proxy(a, 2) },
+	"socks-proxy":    func(a []string) string { return proxy(a, 1) },
+	"dhcp-option":    dhcpOption,
+	"static-challenge": func(a []string) string {
+		if len(a) != 2 {
+			return "2 arguments expected"
+		}
+		if !safeText(a[0]) {
+			return "unsafe prompt text"
+		}
+		return oneOf(a[1:], "0", "1")
+	},
+}
+
+// one checks that a has exactly one argument and applies f (inRange-like) to it.
+func one(a []string, f func([]string, int, int) string, lo, hi int) string {
+	if len(a) != 1 {
+		return "1 argument expected"
+	}
+	return f(a, lo, hi)
+}
+
+func inRangeOrZero(a []string, lo, hi int) string {
+	if a[0] == "0" {
+		return ""
+	}
+	return inRange(a, lo, hi)
+}
+
+// safeText: printable text with no quote, backslash or control character.
+func safeText(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == '"' || r == '\'' || r == '\\' || r == '#' || r == ';' {
+			return false
+		}
+	}
+	return true
+}
+
+func remoteCertKU(a []string) string {
+	if len(a) < 1 || len(a) > 8 {
+		return "1 to 8 arguments expected"
+	}
+	for _, s := range a {
+		if len(s) < 1 || len(s) > 4 {
+			return "hex token expected"
+		}
+		for _, r := range s {
+			if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+				return "hex token expected"
+			}
+		}
+	}
+	return ""
+}
+
+func pullFilter(a []string) string {
+	if len(a) != 2 {
+		return "2 arguments expected"
+	}
+	if r := oneOf(a[:1], "accept", "ignore", "reject"); r != "" {
+		return r
+	}
+	if !safeText(a[1]) {
+		return "unsafe text"
+	}
+	return ""
+}
+
+// proxy: <host> <port> (http) or <host> [<port>] (socks), never an auth file, "auto" or "stdin".
+func proxy(a []string, minArgs int) string {
+	if len(a) < minArgs || len(a) > 2 {
+		return "host and port expected, no auth file"
+	}
+	if !validHost(a[0]) {
+		return "invalid host"
+	}
+	if len(a) == 2 {
+		return inRange(a[1:], 1, 65535)
+	}
+	return ""
+}
+
+func dhcpOption(a []string) string {
+	if len(a) != 2 {
+		return "2 arguments expected"
+	}
+	switch a[0] {
+	case "DNS", "DNS6":
+		if ip, err := netip.ParseAddr(a[1]); err != nil || ip.Zone() != "" {
+			return "invalid IP"
+		}
+	case "DOMAIN", "DOMAIN-SEARCH":
+		if !validHost(a[1]) {
+			return "invalid domain"
+		}
+	default:
+		return "expected option: DNS|DNS6|DOMAIN|DOMAIN-SEARCH"
+	}
+	return ""
 }
 
 func lit(v string) argSpec {
@@ -513,6 +628,10 @@ func Parse(content []byte) (*Config, error) {
 		if strings.HasPrefix(d, "--") {
 			return nil, rej(d, "is forbidden (\"--\" prefix not accepted)")
 		}
+		if d == "setenv" && len(args) == 2 && args[0] == "opt" && args[1] == "block-outside-dns" {
+			out.WriteString("block-outside-dns\n") // the only setenv form accepted
+			continue
+		}
 		if r, ok := dangerous[d]; ok {
 			return nil, rej(d, r)
 		}
@@ -557,6 +676,11 @@ func Parse(content []byte) (*Config, error) {
 			// regenerate from the validated values (drops leading zeros)
 			for i, a := range args {
 				args[i] = strconv.Itoa(atoi(a))
+			}
+		}
+		for i, a := range args {
+			if a == "" || strings.ContainsAny(a, " \t") {
+				args[i] = "\"" + a + "\"" // safeText guarantees no inner quote
 			}
 		}
 		out.WriteString(strings.Join(append([]string{d}, args...), " ") + "\n")

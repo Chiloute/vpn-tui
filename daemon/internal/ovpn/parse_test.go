@@ -364,3 +364,55 @@ func TestTimingDirectives(t *testing.T) {
 		})
 	}
 }
+
+func TestCorpPfsense(t *testing.T) {
+	c, err := Parse(readTD(t, "corp-pfsense.ovpn"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(c.Sanitized)
+	for _, w := range []string{"\nblock-outside-dns\n", "\npull-filter ignore \"dhcp-option DNS6\"\n", "\nstatic-challenge \"Enter OTP code\" 1\n"} {
+		if !strings.Contains(s, w) {
+			t.Errorf("missing %q in:\n%s", w, s)
+		}
+	}
+	if strings.Contains(s, "setenv") {
+		t.Error("setenv leaked")
+	}
+	if _, err := Parse(c.Sanitized); err != nil {
+		t.Fatalf("re-parse: %v", err)
+	}
+}
+
+func TestEnterpriseDirectives(t *testing.T) {
+	ok := []string{
+		"tun-mtu 576", "tun-mtu 9000", "fragment 0", "fragment 1300", "float", "sndbuf 0", "rcvbuf 16777216",
+		"lport 1", "remote-cert-ku 80", "route-metric 0", "push-peer-info",
+		"pull-filter accept \"route 10.\"", "pull-filter reject x",
+		"http-proxy 10.0.0.1 8080", "socks-proxy p.example.com", "socks-proxy p.example.com 1080",
+		"dhcp-option DNS 1.1.1.1", "dhcp-option DNS6 2606:4700::1111", "dhcp-option DOMAIN-SEARCH a.example.com",
+		"static-challenge \"OTP\" 0", "setenv opt block-outside-dns",
+	}
+	for _, d := range ok {
+		if _, err := Parse([]byte(base + d + "\n")); err != nil {
+			t.Errorf("%q rejected: %v", d, err)
+		}
+	}
+	bad := []string{
+		"tun-mtu 575", "tun-mtu 9001", "tun-mtu", "fragment 100", "fragment 9001", "float 1",
+		"sndbuf 16777217", "rcvbuf -1", "lport 0", "lport 65536", "remote-cert-ku xyz", "remote-cert-ku 12345", "remote-cert-ku",
+		"route-metric 65536", "push-peer-info x",
+		"pull-filter allow x", "pull-filter accept \"a'b\"", "pull-filter accept 'a\"b'", "pull-filter accept \"a\\b\"", "pull-filter accept", "pull-filter accept \"a#b\"", "pull-filter accept \"a;b\"", "static-challenge \"a#b\" 1", "static-challenge \"a;b\" 1",
+		"http-proxy 10.0.0.1", "http-proxy 10.0.0.1 8080 /etc/shadow", "http-proxy 10.0.0.1 8080 auto",
+		"http-proxy 10.0.0.1 8080 stdin", "http-proxy bad_host! 8080", "http-proxy 10.0.0.1 0",
+		"socks-proxy p.example.com 1080 /tmp/auth", "socks-proxy p.example.com 70000", "socks-proxy",
+		"dhcp-option DNS notip", "dhcp-option DNS6 fe80::1%eth0", "dhcp-option DOMAIN a;b", "dhcp-option DISABLE-NBT",
+		"dhcp-option DNS", "static-challenge \"a\" 2", "static-challenge \"a\"", "static-challenge a\\b 1",
+		"setenv FOO bar", "setenv opt block-outside-dns x", "setenv opt other", "setenv opt", "pkcs12 /tmp/x.p12",
+	}
+	for _, d := range bad {
+		if _, err := Parse([]byte(base + d + "\n")); err == nil {
+			t.Errorf("%q accepted", d)
+		}
+	}
+}
