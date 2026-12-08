@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/Chiloute/vpn-tui/daemon/internal/dns"
@@ -24,7 +27,7 @@ type WireGuard struct {
 }
 
 // tunnel wraps a link; a stale handshake kills it like a vanished interface does.
-func (d WireGuard) tunnel(ctx context.Context, p *profile.Profile, l *wg.Link) (*tunnel, []string) {
+func (d WireGuard) tunnel(ctx context.Context, p *profile.Profile, l *wg.Link) (*diagTunnel, []string) {
 	to, every := d.HandshakeTimeout, d.CheckEvery
 	if to <= 0 {
 		to = 180 * time.Second
@@ -34,10 +37,86 @@ func (d WireGuard) tunnel(ctx context.Context, p *profile.Profile, l *wg.Link) (
 	}
 	start := time.Now()
 	idx := ifindex() // shortcut: a reconnection racing the teardown is only vetoed once its iface exists
-	stop, warns := withDNS(ctx, d.DNS, p, nil, l.Down)
-	return newTunnel(func(ctx context.Context) <-chan struct{} {
+	be, rec := recordDNS(d.DNS)
+	stop, warns := withDNS(ctx, be, p, nil, l.Down)
+	t := newTunnel(func(ctx context.Context) <-chan struct{} {
 		return watchHandshake(ctx, l.LastHandshake, func() uint64 { _, tx := l.Stats(); return tx }, start, to, every, time.Now)
-	}, stop, l.Stats, func() bool { cur := ifindex(); return cur == 0 || cur == idx }), warns
+	}, stop, l.Stats, func() bool { cur := ifindex(); return cur == 0 || cur == idx })
+	return &diagTunnel{tunnel: t, rec: rec, hs: l.LastHandshake}, warns
+}
+
+// dnsRec decorates a dns.Backend to remember what was successfully applied.
+type dnsRec struct {
+	dns.Backend
+	mu   sync.Mutex
+	info state.DNSInfo
+}
+
+func (r *dnsRec) Apply(ctx context.Context, iface string, servers []netip.Addr, domains []string, force bool) error {
+	err := r.Backend.Apply(ctx, iface, servers, domains, force)
+	if err == nil {
+		di := state.DNSInfo{Backend: r.Name(), Domains: slices.Clone(domains)}
+		for _, a := range servers {
+			di.Servers = append(di.Servers, a.String())
+		}
+		r.mu.Lock()
+		r.info = di
+		r.mu.Unlock()
+	}
+	return err
+}
+
+// recordDNS keeps a nil backend nil (withDNS then warns).
+func recordDNS(b dns.Backend) (dns.Backend, *dnsRec) {
+	if b == nil {
+		return nil, nil
+	}
+	r := &dnsRec{Backend: b}
+	return r, r
+}
+
+// diagTunnel adds state.Diagnoser to tunnel; hs is the WireGuard last handshake (nil for OpenVPN).
+type diagTunnel struct {
+	*tunnel
+	rec *dnsRec
+	hs  func() time.Time
+}
+
+func (t *diagTunnel) Diag() state.TunnelDiag {
+	var d state.TunnelDiag
+	if t.rec != nil {
+		t.rec.mu.Lock()
+		d.DNS = t.rec.info
+		t.rec.mu.Unlock()
+	}
+	if t.hs != nil {
+		if h := t.hs(); !h.IsZero() {
+			age := max(time.Since(h), 0)
+			d.HandshakeAge = &age
+		}
+	}
+	return d
+}
+
+// NeedsResolve is false when every endpoint host is a literal IP.
+func (d WireGuard) NeedsResolve(p *profile.Profile) bool {
+	c, err := d.config(p)
+	if err != nil {
+		return true
+	}
+	for _, pe := range c.Peers {
+		if pe.Endpoint == "" {
+			continue
+		}
+		host, _, err := net.SplitHostPort(pe.Endpoint)
+		if err != nil {
+			return true
+		}
+		if _, err := netip.ParseAddr(host); err != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // Adopt re-attaches to the interface left by a previous daemon.

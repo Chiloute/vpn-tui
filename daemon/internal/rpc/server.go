@@ -10,12 +10,14 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"net/netip"
 	"os/user"
 	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
 
+	"github.com/Chiloute/vpn-tui/daemon/internal/netinfo"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
 	"github.com/Chiloute/vpn-tui/daemon/internal/state"
 	"github.com/Chiloute/vpn-tui/proto"
@@ -47,6 +49,8 @@ type Server struct {
 	// Mgr backs status/up/down/events_subscribe; nil keeps them not_implemented
 	// (status then answers disarmed). Drivers are injected through Mgr.Drivers.
 	Mgr *state.Manager
+	// Routes lists the routes of an interface for diagnostics (default netinfo.Routes).
+	Routes func(iface string) ([]netip.Prefix, error)
 
 	ctx               context.Context // set by Serve
 	request, response *jsonschema.Schema
@@ -76,6 +80,13 @@ func New() (*Server, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func (s *Server) routes(iface string) ([]netip.Prefix, error) {
+	if s.Routes != nil {
+		return s.Routes(iface)
+	}
+	return netinfo.Routes(iface)
 }
 
 // GroupMember returns a Member func based on membership of the named group.
@@ -252,7 +263,8 @@ func (s *Server) dispatch(line []byte) (any, any, *rpcError) {
 }
 
 var disarmedStatus = map[string]any{
-	"state": "disarmed", "profile": nil, "killswitch": false, "lhost": nil,
+	"state": "disarmed", "profile": nil, "killswitch": false, "lhost": nil, "lhost6": nil,
+	"route_leaks": []string{}, "engagement": nil,
 	"scope": []string{}, "since": nil, "reconnect": map[string]int{"attempt": 0, "max": 0},
 	"interface": nil, "rx_bytes": 0, "tx_bytes": 0,
 }

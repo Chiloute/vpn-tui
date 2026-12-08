@@ -12,6 +12,7 @@ import (
 
 	"github.com/Chiloute/vpn-tui/daemon/internal/driver"
 	"github.com/Chiloute/vpn-tui/daemon/internal/events"
+	"github.com/Chiloute/vpn-tui/daemon/internal/nft"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
 	"github.com/Chiloute/vpn-tui/daemon/internal/state"
 )
@@ -35,6 +36,8 @@ func (s *Server) vpnMethod(method string, raw json.RawMessage) (res any, e *rpcE
 			return disarmedStatus, nil, true
 		}
 		return s.status(), nil, true
+	case "diagnostics":
+		return s.diagnostics(), nil, true
 	case "up", "down", "panic_off", "logs", "events_subscribe", "scope_learn_accept":
 	default:
 		return nil, nil, false
@@ -51,6 +54,7 @@ func (s *Server) vpnMethod(method string, raw json.RawMessage) (res any, e *rpcE
 			Password     string `json:"password"`
 			PrivateKey   string `json:"private_key"`
 			PresharedKey string `json:"preshared_key"`
+			OTP          string `json:"otp"`
 		}
 	}
 	if len(raw) > 0 {
@@ -105,7 +109,7 @@ func (s *Server) vpnMethod(method string, raw json.RawMessage) (res any, e *rpcE
 	var sec state.Secrets
 	if p.Secrets != nil {
 		sec = state.Secrets{Username: p.Secrets.Username, Password: p.Secrets.Password,
-			PrivateKey: p.Secrets.PrivateKey, PresharedKey: p.Secrets.PresharedKey}
+			PrivateKey: p.Secrets.PrivateKey, PresharedKey: p.Secrets.PresharedKey, OTP: p.Secrets.OTP}
 	}
 	if prof.Secrets.KeyringRef != "" && (prof.Type == profile.TypeOpenVPN && sec.Username == "" || prof.Type == profile.TypeWireGuard && sec.PrivateKey == "") {
 		return nil, &rpcError{CodeInvalidPar, "missing secrets for this profile"}, true
@@ -166,18 +170,22 @@ func (s *Server) learnAccept(id string, cidrs []string) (any, *rpcError, bool) {
 // status maps Manager.Status on result_status; scope is the active profile's scope.cidrs.
 func (s *Server) status() map[string]any {
 	st := s.Mgr.Status()
-	var profileID, lhost, since, iface any
+	var profileID, lhost, lhost6, since, iface, engagement any
 	scope := []string{}
 	if st.Profile != "" {
 		profileID = st.Profile
 		if s.Store != nil {
 			if p, err := s.Store.Get(st.Profile); err == nil {
 				scope = nn(slices.Clone(p.Scope.CIDRs))
+				engagement = map[string]string{"not_before": p.Engagement.NotBefore, "not_after": p.Engagement.NotAfter}
 			}
 		}
 	}
 	if a, err := netip.ParseAddr(st.LHOST); err == nil && a.Is4() {
 		lhost = st.LHOST
+	}
+	if a, err := netip.ParseAddr(st.LHOST6); err == nil && a.Is6() {
+		lhost6 = st.LHOST6
 	}
 	if st.Since != nil {
 		since = st.Since.UTC().Format(time.RFC3339)
@@ -186,10 +194,53 @@ func (s *Server) status() map[string]any {
 		iface = st.Iface
 	}
 	return map[string]any{
-		"state": st.State, "profile": profileID, "killswitch": st.Killswitch, "lhost": lhost,
+		"state": st.State, "profile": profileID, "killswitch": st.Killswitch, "lhost": lhost, "lhost6": lhost6,
+		"route_leaks": nn(st.RouteLeaks), "engagement": engagement,
 		"scope": scope, "since": since, "reconnect": map[string]int{"attempt": st.Attempt, "max": st.Max},
 		"interface": iface, "rx_bytes": st.Rx, "tx_bytes": st.Tx,
 	}
+}
+
+// diagnostics maps Manager.Inspect and the live routes on result_diagnostics; never a secret.
+func (s *Server) diagnostics() map[string]any {
+	st := map[string]any{"state": state.Disarmed, "interface": nil, "rules": nil, "routes": []string{}, "route_leaks": []string{},
+		"dns": map[string]any{"backend": nil, "servers": []string{}, "domains": []string{}}, "handshake_age_s": nil}
+	if s.Mgr == nil {
+		return st
+	}
+	ms := s.Mgr.Status()
+	in := s.Mgr.Inspect()
+	st["state"], st["route_leaks"] = ms.State, nn(ms.RouteLeaks)
+	if ms.Iface != "" {
+		st["interface"] = ms.Iface
+		if rs, err := s.routes(ms.Iface); err == nil {
+			r := []string{}
+			for _, p := range rs {
+				r = append(r, p.String())
+			}
+			st["routes"] = r
+		}
+	}
+	if in.Rules {
+		mode := nft.Locked
+		if in.Mode == state.Armed {
+			mode = nft.Armed
+		}
+		if rs, err := nft.Build(in.Spec, mode); err != nil {
+			slog.Warn("diagnostics: cannot render rules", "err", err)
+		} else {
+			st["rules"] = rs.Render()
+		}
+	}
+	be := any(nil)
+	if in.DNS.Backend != "" {
+		be = in.DNS.Backend
+	}
+	st["dns"] = map[string]any{"backend": be, "servers": nn(in.DNS.Servers), "domains": nn(in.DNS.Domains)}
+	if in.HandshakeAge != nil {
+		st["handshake_age_s"] = int64(in.HandshakeAge.Seconds())
+	}
+	return st
 }
 
 // stream acks events_subscribe then pushes one notification per event until the

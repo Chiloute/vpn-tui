@@ -101,6 +101,57 @@ type Status struct {
 	Rx, Tx     uint64
 }
 
+// NeedsResolver is optionally implemented by a Driver: false when no DNS resolution is needed (literal IPs only).
+type NeedsResolver interface{ NeedsResolve(*profile.Profile) bool }
+
+// DNSInfo is what a tunnel really applied (never secrets).
+type DNSInfo struct {
+	Backend          string
+	Servers, Domains []string
+}
+
+// TunnelDiag is optionally reported by a Tunnel (Diagnoser).
+type TunnelDiag struct {
+	DNS          DNSInfo
+	HandshakeAge *time.Duration // WireGuard only, nil if unknown
+}
+
+type Diagnoser interface{ Diag() TunnelDiag }
+
+// Inspection is a consistent snapshot for the diagnostics RPC.
+type Inspection struct {
+	Rules bool   // a firewall table should exist
+	Spec  Spec   // valid when Rules
+	Mode  string // Armed or Locked, valid when Rules
+	TunnelDiag
+}
+
+// Inspect returns the current firewall spec/mode and tunnel diagnostics under the state lock.
+func (m *Manager) Inspect() Inspection {
+	m.smu.Lock()
+	defer m.smu.Unlock()
+	var in Inspection
+	s := m.sess
+	switch {
+	case m.state == Locked:
+		in.Rules, in.Mode, in.Spec = true, Locked, Spec{Profile: lockStub("")}
+	case s != nil && s.ks() && (m.state == Armed || m.state == Reconnecting):
+		in.Rules, in.Mode = true, Armed
+		if m.state == Reconnecting {
+			in.Mode = Locked
+		}
+	}
+	if s != nil {
+		if in.Rules {
+			in.Spec = Spec{Profile: s.p, Iface: s.iface, Endpoints: s.eps}
+		}
+		if d, ok := s.tun.(Diagnoser); ok {
+			in.TunnelDiag = d.Diag()
+		}
+	}
+	return in
+}
+
 // Adopter is optionally implemented by a Driver to re-attach to a tunnel that survived a daemon restart.
 type Adopter interface {
 	Adopt(ctx context.Context, p *profile.Profile, iface string, pid int) (Tunnel, Info, error)
@@ -225,7 +276,7 @@ func (m *Manager) set(state string, s *session) {
 	}
 	pe := Persisted{State: state, Since: &m.since, Updated: time.Now().UTC()}
 	if s != nil {
-		pe.Profile, pe.Iface, pe.LHOST, pe.PID = s.p.ID, s.iface, s.lhost, s.pid
+		pe.Profile, pe.Iface, pe.LHOST, pe.LHOST6, pe.PID = s.p.ID, s.iface, s.lhost, s.lhost6, s.pid
 	}
 	if m.StatePath != "" {
 		if err := writeAtomic(m.StatePath, pe); err != nil {
@@ -442,17 +493,21 @@ func (m *Manager) Up(ctx context.Context, p *profile.Profile, sec Secrets) error
 		eps []Endpoint
 		err error
 	)
-	if ns, ok := drv.(interface{ NeedsResolve(*profile.Profile) bool }); cur == Locked && (!ok || ns.NeedsResolve(p)) {
+	ns, hasNS := drv.(NeedsResolver)
+	if cur == Locked {
 		// M2: resolve through a lock that lets DNS out, never through a disarm
 		base := Spec{Profile: p}
 		if prev != nil {
 			base = Spec{Profile: prev.p, Iface: prev.iface, Endpoints: prev.eps}
 		}
-		if lerr := m.FW.LockResolve(base); lerr != nil {
-			m.emit("error", lerr.Error())
-			return lerr
+		rctx, rcancel := ctx, context.CancelFunc(func() {})
+		if !hasNS || ns.NeedsResolve(p) {
+			if lerr := m.FW.LockResolve(base); lerr != nil {
+				m.emit("error", lerr.Error())
+				return lerr
+			}
+			rctx, rcancel = context.WithTimeout(ctx, 10*time.Second)
 		}
-		rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
 		m.smu.Lock()
 		m.upCancel = rcancel // Down/PanicOff cut the resolution short
 		m.smu.Unlock()
@@ -467,6 +522,7 @@ func (m *Manager) Up(ctx context.Context, p *profile.Profile, sec Secrets) error
 		if err == nil {
 			base.Endpoints = union(base.Endpoints, eps)
 		}
+		// always re-applied, even when LockResolve was skipped: never leave a residual resolve lock
 		if lerr := m.FW.Lock(base); lerr != nil {
 			m.emit("error", lerr.Error())
 			return lerr
@@ -650,6 +706,7 @@ type Persisted struct {
 	State   string     `json:"state"`
 	Iface   string     `json:"iface"`
 	LHOST   string     `json:"lhost"`
+	LHOST6  string     `json:"lhost6,omitempty"`
 	PID     int        `json:"pid"`
 	Since   *time.Time `json:"since"`
 	Updated time.Time  `json:"updated"`

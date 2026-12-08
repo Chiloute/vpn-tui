@@ -3,6 +3,9 @@ export type Status = {
   profile: string | null;
   killswitch: boolean;
   lhost: string | null;
+  lhost6?: string | null; // optional in TS only so fixtures outside T11 scope still typecheck; the daemon always sends it
+  route_leaks?: string[];
+  engagement?: { not_before: string; not_after: string } | null;
   scope: string[];
   since: string | null;
   reconnect: { attempt: number; max: number };

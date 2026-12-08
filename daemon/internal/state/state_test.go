@@ -651,6 +651,10 @@ func TestUpFromLockedSkipsResolveForLiteralIPs(t *testing.T) {
 			t.Fatal("unexpected LockResolve", e.l.get())
 		}
 	}
+	// the lock is still re-applied (never a residual LockResolve), before anything else
+	if g := e.l.get(); len(g) == 0 || !strings.HasPrefix(g[0], "Lock(a:9.9.9.9") {
+		t.Fatal(g)
+	}
 }
 
 func TestRouteLeaksNotStoredWhenLocked(t *testing.T) {

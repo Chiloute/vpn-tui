@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,5 +57,72 @@ func TestWireGuardUpDown(t *testing.T) {
 	}
 	if netinfo.Exists(Iface) || m.Status().State != state.Locked { // kill switch: failed up -> locked
 		t.Fatalf("leftovers after handshake failure: %v %+v", netinfo.Exists(Iface), m.Status())
+	}
+}
+
+func TestNeedsResolve(t *testing.T) {
+	st := &profile.Store{Root: t.TempDir()}
+	st.Init()
+	wgc := func(ep string) string {
+		return "[Interface]\nPrivateKey = @keyring\nAddress = 10.200.0.2/32\n\n[Peer]\nPublicKey = " + strings.Repeat("A", 43) + "=\nEndpoint = " + ep + "\nAllowedIPs = 10.200.0.0/24\n"
+	}
+	ovc := func(host string) string {
+		return "client\ndev tun\nproto udp\nremote " + host + " 1194\nnobind\n"
+	}
+	for _, c := range []struct {
+		typ, id, conf string
+		want          bool
+	}{
+		{"wireguard", "wg-ip", wgc("192.0.2.1:51820"), false},
+		{"wireguard", "wg-ip6", wgc("[2001:db8::1]:51820"), false},
+		{"wireguard", "wg-name", wgc("vpn.example.com:51820"), true},
+		{"openvpn", "ov-ip", ovc("192.0.2.1"), false},
+		{"openvpn", "ov-name", ovc("vpn.example.com"), true},
+	} {
+		p, err := st.Import(c.typ, c.id, c.id, c.conf)
+		if err != nil {
+			t.Fatalf("%s: %v", c.id, err)
+		}
+		var got bool
+		if c.typ == "wireguard" {
+			got = WireGuard{Store: st}.NeedsResolve(p)
+		} else {
+			got = OpenVPN{Store: st}.NeedsResolve(p)
+		}
+		if got != c.want {
+			t.Errorf("%s: NeedsResolve=%v", c.id, got)
+		}
+	}
+	if !(WireGuard{Store: st}).NeedsResolve(&profile.Profile{ID: "missing"}) {
+		t.Error("unreadable config must resolve")
+	}
+}
+
+type fakeBackend struct{ err error }
+
+func (fakeBackend) Name() string { return "fake" }
+func (b fakeBackend) Apply(context.Context, string, []netip.Addr, []string, bool) error {
+	return b.err
+}
+func (fakeBackend) Revert(context.Context, string) error { return nil }
+
+func TestDNSRecorder(t *testing.T) {
+	if b, r := recordDNS(nil); b != nil || r != nil {
+		t.Fatal("nil backend must stay nil")
+	}
+	for _, c := range []struct {
+		err  error
+		want string
+	}{{nil, "fake"}, {errors.New("boom"), ""}} {
+		b, r := recordDNS(fakeBackend{c.err})
+		b.Apply(context.Background(), Iface, []netip.Addr{netip.MustParseAddr("10.0.0.1")}, []string{"corp.test"}, false)
+		d := (&diagTunnel{rec: r}).Diag()
+		if d.DNS.Backend != c.want || c.want != "" && (d.DNS.Servers[0] != "10.0.0.1" || d.DNS.Domains[0] != "corp.test") || d.HandshakeAge != nil {
+			t.Errorf("%v: %+v", c.err, d)
+		}
+	}
+	h := time.Now().Add(-5 * time.Second)
+	if d := (&diagTunnel{hs: func() time.Time { return h }}).Diag(); d.HandshakeAge == nil || *d.HandshakeAge < 5*time.Second {
+		t.Errorf("%+v", d)
 	}
 }

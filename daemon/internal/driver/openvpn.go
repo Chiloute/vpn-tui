@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -85,10 +86,26 @@ func (d OpenVPN) Up(ctx context.Context, p *profile.Profile, s state.Secrets, ep
 	return t, info, nil
 }
 
-func (d OpenVPN) ovpnTunnel(ctx context.Context, p *profile.Profile, proc *ovpn.Process) (*tunnel, []string) {
-	stop, warns := withDNS(ctx, d.DNS, p, proc.Pushed, proc.Stop)
-	return newTunnel(func(context.Context) <-chan struct{} { return proc.Dead() }, stop,
-		func() (uint64, uint64) { rx, tx, _ := netinfo.LinkStats(Iface); return rx, tx }, nil), warns
+func (d OpenVPN) ovpnTunnel(ctx context.Context, p *profile.Profile, proc *ovpn.Process) (*diagTunnel, []string) {
+	be, rec := recordDNS(d.DNS)
+	stop, warns := withDNS(ctx, be, p, proc.Pushed, proc.Stop)
+	t := newTunnel(func(context.Context) <-chan struct{} { return proc.Dead() }, stop,
+		func() (uint64, uint64) { rx, tx, _ := netinfo.LinkStats(Iface); return rx, tx }, nil)
+	return &diagTunnel{tunnel: t, rec: rec}, warns
+}
+
+// NeedsResolve is false when every remote is a literal IP.
+func (d OpenVPN) NeedsResolve(p *profile.Profile) bool {
+	c, err := d.config(p)
+	if err != nil {
+		return true
+	}
+	for _, r := range c.Remotes {
+		if _, err := netip.ParseAddr(r.Host); err != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // Adopt re-attaches to the OpenVPN left by a previous daemon (comm checked by ovpn.Adopt).

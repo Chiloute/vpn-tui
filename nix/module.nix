@@ -31,7 +31,7 @@
     "--reconnect-max-backoff ${cfg.reconnect.maxBackoff}"
     "--handshake-timeout ${cfg.handshakeTimeout}"
     "--journal-max-age ${cfg.journalMaxAge}"
-  ];
+  ] ++ lib.optional (cfg.egressUrl != "") "--egress-url ${lib.escapeShellArg cfg.egressUrl}";
 
   hardening = {
     CapabilityBoundingSet = "CAP_NET_ADMIN CAP_NET_RAW";
@@ -93,6 +93,11 @@ in {
       type = duration;
       default = "180s";
       description = "WireGuard: the tunnel is considered dead after this long without a handshake.";
+    };
+    egressUrl = mkOption {
+      type = types.str;
+      default = "";
+      description = "URL answering the public IP (at most 64 bytes), fetched through the tunnel for profiles that record egress. Empty: disabled.";
     };
     journalMaxAge = mkOption {
       type = duration;

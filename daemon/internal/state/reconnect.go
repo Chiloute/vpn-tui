@@ -420,6 +420,9 @@ func (m *Manager) Reconcile(ctx context.Context, k Kernel, get func(id string) (
 	if info.LHOST.IsValid() {
 		s.lhost = info.LHOST.String()
 	}
+	if info.LHOST6.IsValid() {
+		s.lhost6 = info.LHOST6.String()
+	}
 	for _, l := range info.Learned {
 		s.scope = append(s.scope, l.String())
 	}
@@ -434,6 +437,7 @@ func (m *Manager) Reconcile(ctx context.Context, k Kernel, get func(id string) (
 	m.set(Armed, s)
 	m.writeMarker(s)
 	m.emit("reconcile", "resumed")
+	m.afterArm(s)
 	go m.watch(s)
 	return "resumed", nil
 }

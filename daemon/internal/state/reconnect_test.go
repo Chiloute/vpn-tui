@@ -15,6 +15,7 @@ import (
 
 	"github.com/Chiloute/vpn-tui/daemon/internal/events"
 	"github.com/Chiloute/vpn-tui/daemon/internal/health"
+	"github.com/Chiloute/vpn-tui/daemon/internal/netinfo"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
 	"github.com/Chiloute/vpn-tui/proto"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -48,6 +49,7 @@ type scriptDrv struct {
 	block    chan struct{}
 	warn     []string
 	secs     []Secrets
+	adopt6   netip.Addr // LHOST6 reported by Adopt
 }
 
 func (d *scriptDrv) Endpoints(_ context.Context, p *profile.Profile) ([]Endpoint, error) {
@@ -77,7 +79,7 @@ func (d *scriptDrv) Adopt(_ context.Context, p *profile.Profile, iface string, p
 	d.mu.Lock()
 	d.tuns = append(d.tuns, t)
 	d.mu.Unlock()
-	return t, Info{Iface: iface, PID: pid}, nil
+	return t, Info{Iface: iface, PID: pid, LHOST6: d.adopt6}, nil
 }
 func (d *scriptDrv) last() *tun2 {
 	d.mu.Lock()
@@ -513,6 +515,40 @@ func TestReconcileResumedNoSecrets(t *testing.T) {
 		t.Fatal(lockDetail)
 	}
 	noDisarm(t, r.l)
+}
+
+func TestReconcileResumedMonitorsRoutesAndKeepsLHOST6(t *testing.T) {
+	r := newRig(t, 5)
+	r.d.adopt6 = netip.MustParseAddr("fd00::2")
+	r.m.RouteLeaks = func([]netip.Prefix, string) []netinfo.Leak {
+		return []netinfo.Leak{{Prefix: netip.MustParsePrefix("10.0.0.0/8"), Via: "eth0"}}
+	}
+	r.m.WatchRoutes = func(context.Context) <-chan struct{} { return make(chan struct{}) }
+	writeAtomic(r.m.StatePath, Persisted{Profile: "a", State: Armed, Iface: "tun-a"})
+	got, err := r.m.Reconcile(context.Background(), fakeKernel{ifaces: map[string]bool{"tun-a": true}},
+		func(id string) (*profile.Profile, error) {
+			p := prof(id, true)
+			p.Scope.CIDRs = []string{"10.0.0.0/8"}
+			return p, nil
+		})
+	if got != "resumed" || err != nil {
+		t.Fatal(got, err)
+	}
+	wait(t, func() bool { return len(r.m.Status().RouteLeaks) == 1 })
+	if st := r.m.Status(); st.LHOST6 != "fd00::2" {
+		t.Fatalf("%+v", st)
+	}
+	p, err := Load(r.m.StatePath)
+	if err != nil || p.LHOST6 != "fd00::2" {
+		t.Fatalf("%+v %v", p, err)
+	}
+	// old state.json without lhost6
+	if err := os.WriteFile(r.m.StatePath, []byte(`{"profile":"a","state":"armed","iface":"x","lhost":"","pid":0,"since":null,"updated":"2026-01-01T00:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := Load(r.m.StatePath); err != nil || p.LHOST6 != "" {
+		t.Fatalf("%+v %v", p, err)
+	}
 }
 
 // blockUpDrv blocks Driver.Up until released, to simulate a slow Up overtaken by PanicOff.

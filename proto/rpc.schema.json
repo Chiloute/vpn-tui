@@ -96,7 +96,8 @@
           "required": ["username", "password"],
           "properties": {
             "username": { "type": "string", "minLength": 1, "maxLength": 256 },
-            "password": { "type": "string", "maxLength": 1024 }
+            "password": { "type": "string", "maxLength": 1024 },
+            "otp": { "type": "string", "pattern": "^[A-Za-z0-9]{1,32}$", "minLength": 1, "maxLength": 32 }
           }
         },
         {
@@ -141,6 +142,15 @@
         "profile": { "oneOf": [{ "$ref": "#/$defs/profile_id" }, { "type": "null" }] },
         "killswitch": { "type": "boolean" },
         "lhost": { "oneOf": [{ "$ref": "#/$defs/ipv4" }, { "type": "null" }] },
+        "lhost6": { "type": ["string", "null"], "maxLength": 45, "pattern": "^[0-9a-fA-F:.]+$" },
+        "route_leaks": { "$ref": "#/$defs/route_leaks" },
+        "engagement": {
+          "oneOf": [
+            { "type": "object", "additionalProperties": false, "required": ["not_before", "not_after"],
+              "properties": { "not_before": { "$ref": "#/$defs/rfc3339_or_empty" }, "not_after": { "$ref": "#/$defs/rfc3339_or_empty" } } },
+            { "type": "null" }
+          ]
+        },
         "scope": { "$ref": "#/$defs/cidr_list" },
         "since": { "oneOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }] },
         "reconnect": {
@@ -155,6 +165,32 @@
         "interface": { "type": ["string", "null"], "maxLength": 15 },
         "rx_bytes": { "type": "integer", "minimum": 0 },
         "tx_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+
+    "route_leaks": { "type": "array", "maxItems": 1024, "items": { "type": "string", "maxLength": 1024 } },
+    "params_diagnostics": { "$ref": "#/$defs/params_empty" },
+    "result_diagnostics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "interface", "rules", "routes", "route_leaks", "dns", "handshake_age_s"],
+      "properties": {
+        "state": { "$ref": "#/$defs/state" },
+        "interface": { "type": ["string", "null"], "maxLength": 15 },
+        "rules": { "type": ["string", "null"], "description": "Rendered nft ruleset in force, null when disarmed." },
+        "routes": { "$ref": "#/$defs/cidr_list" },
+        "route_leaks": { "$ref": "#/$defs/route_leaks" },
+        "dns": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["backend", "servers", "domains"],
+          "properties": {
+            "backend": { "type": ["string", "null"], "maxLength": 32 },
+            "servers": { "type": "array", "maxItems": 8, "items": { "type": "string", "maxLength": 45, "pattern": "^[0-9a-fA-F:.]+$" } },
+            "domains": { "type": "array", "maxItems": 16, "items": { "type": "string", "maxLength": 253 } }
+          }
+        },
+        "handshake_age_s": { "type": ["integer", "null"], "minimum": 0 }
       }
     },
 
@@ -249,7 +285,7 @@
     },
 
     "method": {
-      "enum": ["status", "list", "up", "down", "panic_off", "profile_import", "profile_update", "profile_delete", "scope_learn_accept", "events_subscribe", "logs"]
+      "enum": ["status", "list", "up", "down", "panic_off", "profile_import", "profile_update", "profile_delete", "scope_learn_accept", "events_subscribe", "logs", "diagnostics"]
     },
     "request_id": { "oneOf": [{ "type": "integer" }, { "type": "string", "maxLength": 64 }] },
     "request": {
@@ -273,7 +309,8 @@
         { "if": { "properties": { "method": { "const": "profile_delete" } } }, "then": { "required": ["params"], "properties": { "params": { "$ref": "#/$defs/params_profile_delete" } } } },
         { "if": { "properties": { "method": { "const": "scope_learn_accept" } } }, "then": { "required": ["params"], "properties": { "params": { "$ref": "#/$defs/params_scope_learn_accept" } } } },
         { "if": { "properties": { "method": { "const": "events_subscribe" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/params_events_subscribe" } } } },
-        { "if": { "properties": { "method": { "const": "logs" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/params_logs" } } } }
+        { "if": { "properties": { "method": { "const": "logs" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/params_logs" } } } },
+        { "if": { "properties": { "method": { "const": "diagnostics" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/params_diagnostics" } } } }
       ]
     },
     "error": {

@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -11,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -142,5 +146,32 @@ func TestVerifyJournalCmd(t *testing.T) {
 	os.WriteFile(o.journal(), bytes.Replace(data, []byte(`"up"`), []byte(`"xx"`), 1), 0o640)
 	if err := verifyJournalCmd(o, &out); err == nil || !strings.Contains(err.Error(), "line 2") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestEgressFetch(t *testing.T) {
+	var bound []string
+	bind := func(iface string) func(string, string, syscall.RawConn) error {
+		bound = append(bound, iface)
+		return nil
+	}
+	body, code := "203.0.113.7\n", 200
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(code)
+		io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	f := egressFetch(srv.URL, bind)
+	if ip, err := f(context.Background(), "vpntui0"); err != nil || ip != "203.0.113.7" || !slices.Equal(bound, []string{"vpntui0"}) {
+		t.Fatalf("%q %v %v", ip, err, bound)
+	}
+	for name, c := range map[string]struct {
+		body string
+		code int
+	}{"not an ip": {"hello", 200}, "too long": {strings.Repeat("1", 65), 200}, "status": {"203.0.113.7", 500}} {
+		body, code = c.body, c.code
+		if ip, err := f(context.Background(), "vpntui0"); err == nil {
+			t.Errorf("%s: accepted %q", name, ip)
+		}
 	}
 }

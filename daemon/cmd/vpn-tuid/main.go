@@ -3,15 +3,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,6 +28,7 @@ import (
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
 	"github.com/Chiloute/vpn-tui/daemon/internal/rpc"
 	"github.com/Chiloute/vpn-tui/daemon/internal/state"
+	"golang.org/x/sys/unix"
 )
 
 var version = "dev"
@@ -48,6 +53,7 @@ func main() {
 	restoreLock := flag.Bool("restore-lock", false, "oneshot at boot: re-apply the kill switch lock if the armed marker exists, then exit")
 	resolvectl := flag.String("resolvectl", "", "resolvectl binary (default: looked up in PATH; none found: profile DNS disabled)")
 	resolvconf := flag.String("resolvconf", "", "resolvconf binary (default: looked up in PATH; fallback when resolvectl is unusable)")
+	egressURL := flag.String("egress-url", "", "URL answering the caller's public IP (<= 64 bytes), fetched through the tunnel when a profile records egress; empty: disabled")
 	verifyJ := flag.Bool("verify-journal", false, "check the events journal hash chain (uses --cache-dir); exit 1 at the first altered line")
 	ver := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
@@ -66,7 +72,7 @@ func main() {
 	}
 	o := opts{resolvectl: *resolvectl, resolvconf: *resolvconf, socket: *socket, group: *group, stateDir: *stateDir, runDir: *runDir, cacheDir: *cacheDir, openvpn: *openvpn,
 		ovpnUser: *ovpnUser, ovpnGroup: *ovpnGroup, marker: *marker, connTimeout: *connTimeout, idle: *idle,
-		maxBackoff: *maxBackoff, hsTimeout: *hsTimeout, journalAge: *journalAge, maxAttempts: *maxAttempts}
+		maxBackoff: *maxBackoff, hsTimeout: *hsTimeout, journalAge: *journalAge, maxAttempts: *maxAttempts, egressURL: *egressURL}
 	var err error
 	switch {
 	case *panicOff:
@@ -85,9 +91,9 @@ func main() {
 }
 
 type opts struct {
-	resolvectl, resolvconf, socket, group, stateDir, runDir, cacheDir, openvpn, ovpnUser, ovpnGroup, marker string
-	connTimeout, idle, maxBackoff, hsTimeout, journalAge                                                    time.Duration
-	maxAttempts                                                                                             int
+	resolvectl, resolvconf, socket, group, stateDir, runDir, cacheDir, openvpn, ovpnUser, ovpnGroup, marker, egressURL string
+	connTimeout, idle, maxBackoff, hsTimeout, journalAge                                                               time.Duration
+	maxAttempts                                                                                                        int
 }
 
 func (o opts) journal() string { return filepath.Join(o.cacheDir, "events.jsonl") }
@@ -105,6 +111,9 @@ func (o opts) manager(store *profile.Store, be dns.Backend) *state.Manager {
 		StatePath:   filepath.Join(o.runDir, "state.json"),
 		MarkerPath:  o.marker,
 		DeleteIface: kernel.DeleteIface,
+	}
+	if o.egressURL != "" {
+		m.Egress = egressFetch(o.egressURL, bindToDevice)
 	}
 	m.Reconnect.MaxAttempts = o.maxAttempts
 	m.Reconnect.Backoff = health.Backoff{Initial: time.Second, Max: o.maxBackoff}
@@ -203,4 +212,50 @@ func listen(path string) (ln net.Listener, owned bool, err error) {
 		return nil, true, err
 	}
 	return ln, true, nil
+}
+
+// bindToDevice pins a socket to iface (SO_BINDTODEVICE, needs CAP_NET_RAW or root).
+func bindToDevice(iface string) func(network, address string, c syscall.RawConn) error {
+	return func(_, _ string, c syscall.RawConn) error {
+		var serr error
+		if err := c.Control(func(fd uintptr) { serr = unix.BindToDevice(int(fd), iface) }); err != nil {
+			return err
+		}
+		return serr
+	}
+}
+
+// egressFetch returns a Manager.Egress: GET url through the socket bound by bind(iface), 5 s, at most
+// 64 bytes, no redirect; the body must be an IP address.
+func egressFetch(url string, bind func(iface string) func(network, address string, c syscall.RawConn) error) func(context.Context, string) (string, error) {
+	return func(ctx context.Context, iface string) (string, error) {
+		d := &net.Dialer{Control: bind(iface)}
+		cl := &http.Client{Timeout: 5 * time.Second,
+			Transport:     &http.Transport{DialContext: d.DialContext, DisableKeepAlives: true},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return "", err
+		}
+		resp, err := cl.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("egress: HTTP %d", resp.StatusCode)
+		}
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 65))
+		if err != nil {
+			return "", err
+		}
+		if len(b) > 64 {
+			return "", errors.New("egress: response too long")
+		}
+		a, err := netip.ParseAddr(strings.TrimSpace(string(b)))
+		if err != nil {
+			return "", errors.New("egress: response is not an IP address")
+		}
+		return a.String(), nil
+	}
 }

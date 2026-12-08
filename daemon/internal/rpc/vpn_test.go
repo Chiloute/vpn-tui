@@ -28,18 +28,26 @@ type fakeTun struct{ dead chan struct{} }
 func (f fakeTun) Down() error             { close(f.dead); return nil }
 func (f fakeTun) Dead() <-chan struct{}   { return f.dead }
 func (f fakeTun) Stats() (uint64, uint64) { return 7, 9 }
+func (f fakeTun) Diag() state.TunnelDiag {
+	age := 12 * time.Second
+	return state.TunnelDiag{DNS: state.DNSInfo{Backend: "resolvectl", Servers: []string{"10.9.0.1"}, Domains: []string{"corp.test"}}, HandshakeAge: &age}
+}
 
-type fakeDriver struct{ fail atomic.Bool }
+type fakeDriver struct {
+	fail atomic.Bool
+	otp  atomic.Value // last Secrets.OTP seen by Up
+}
 
 func (*fakeDriver) Endpoints(context.Context, *profile.Profile) ([]state.Endpoint, error) {
 	return []state.Endpoint{{IP: netip.MustParseAddr("192.0.2.1"), Port: 51820, Proto: "udp"}}, nil
 }
 
-func (f *fakeDriver) Up(context.Context, *profile.Profile, state.Secrets, []state.Endpoint) (state.Tunnel, state.Info, error) {
+func (f *fakeDriver) Up(_ context.Context, _ *profile.Profile, s state.Secrets, _ []state.Endpoint) (state.Tunnel, state.Info, error) {
+	f.otp.Store(s.OTP)
 	if f.fail.Load() {
 		return nil, state.Info{}, errors.New("handshake impossible")
 	}
-	return fakeTun{make(chan struct{})}, state.Info{Iface: "vpntui0", LHOST: netip.MustParseAddr("10.9.0.2"),
+	return fakeTun{make(chan struct{})}, state.Info{Iface: "vpntui0", LHOST: netip.MustParseAddr("10.9.0.2"), LHOST6: netip.MustParseAddr("fd00::2"),
 		Learned: []netip.Prefix{netip.MustParsePrefix("10.9.0.0/24")}}, nil
 }
 
@@ -73,6 +81,7 @@ func TestVPNMethods(t *testing.T) {
 	s, _ := New()
 	s.Member, s.IdleTimeout, s.ReadTimeout, s.Store, s.Mgr = allow, time.Minute, 5*time.Second, st, mgr
 	s.Busy = mgr.Active
+	s.Routes = func(string) ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix("10.9.0.0/24")}, nil }
 	path := serve(t, s)
 
 	// subscriber
@@ -105,6 +114,14 @@ func TestVPNMethods(t *testing.T) {
 	}
 	if r := status(); r["state"] != "disarmed" || r["profile"] != nil || r["lhost"] != nil {
 		t.Fatalf("%v", r)
+	}
+	diag := func() map[string]any {
+		m := req(t, path, "diagnostics", map[string]any{})
+		validate(t, m, "result_diagnostics")
+		return m["result"].(map[string]any)
+	}
+	if d := diag(); d["state"] != "disarmed" || d["rules"] != nil || d["interface"] != nil || d["handshake_age_s"] != nil {
+		t.Fatalf("disarmed diagnostics: %v", d)
 	}
 
 	// errors
@@ -144,6 +161,20 @@ func TestVPNMethods(t *testing.T) {
 	if m := req(t, path, "up", map[string]any{"id": "wg1", "secrets": map[string]any{"private_key": pw}}); code(m) != CodeBusy {
 		t.Errorf("already active: %v", m)
 	}
+	if r := status(); r["lhost6"] != "fd00::2" || len(r["route_leaks"].([]any)) != 0 {
+		t.Fatalf("lhost6/route_leaks: %v", r)
+	}
+	if e, _ := status()["engagement"].(map[string]any); e == nil || e["not_before"] != "" || e["not_after"] != "" {
+		t.Fatalf("engagement: %v", status())
+	}
+	d := diag()
+	dnsd := d["dns"].(map[string]any)
+	rules, _ := d["rules"].(string)
+	if d["state"] != "armed" || d["interface"] != "vpntui0" || !strings.Contains(rules, "vpntui0") || d["handshake_age_s"] != 12.0 ||
+		dnsd["backend"] != "resolvectl" || dnsd["servers"].([]any)[0] != "10.9.0.1" || dnsd["domains"].([]any)[0] != "corp.test" ||
+		d["routes"].([]any)[0] != "10.9.0.0/24" {
+		t.Fatalf("armed diagnostics: %v", d)
+	}
 
 	// scope_learn_accept
 	m := req(t, path, "scope_learn_accept", map[string]any{"id": "wg1", "cidrs": []string{"10.1.0.0/24"}})
@@ -166,6 +197,24 @@ func TestVPNMethods(t *testing.T) {
 		t.Fatalf("%v", r)
 	}
 
+	// OTP reaches the driver and is never logged
+	if _, err := st.Import("openvpn", "thm", "thm", rd(t, "../ovpn/testdata/thm.ovpn")); err != nil {
+		t.Fatal(err)
+	}
+	mgr.Drivers["openvpn"] = fd
+	if m := req(t, path, "up", map[string]any{"id": "thm", "secrets": map[string]any{"username": "u", "password": "p", "otp": "OTPMARK123"}}); code(m) != 0 {
+		t.Fatalf("up otp: %v", m)
+	}
+	if fd.otp.Load() != "OTPMARK123" {
+		t.Fatalf("otp not forwarded: %v", fd.otp.Load())
+	}
+	if m := req(t, path, "up", map[string]any{"id": "thm", "secrets": map[string]any{"username": "u", "password": "p", "otp": "bad otp!"}}); code(m) != CodeInvalidPar {
+		t.Errorf("bad otp: %v", m)
+	}
+	if m := req(t, path, "down", map[string]any{}); code(m) != 0 {
+		t.Fatalf("down: %v", m)
+	}
+
 	// failed connection: clear error, locked (kill switch on), schema-conformant status
 	fd.fail.Store(true)
 	m = req(t, path, "up", map[string]any{"id": "wg1", "secrets": map[string]any{"private_key": pw}})
@@ -175,10 +224,13 @@ func TestVPNMethods(t *testing.T) {
 	if r := status(); r["state"] != "locked" {
 		t.Fatalf("%v", r)
 	}
+	if d := diag(); d["state"] != "locked" || d["rules"] == nil {
+		t.Fatalf("locked diagnostics: %v", d)
+	}
 
 	// no secret anywhere
 	files := logs.String() + rd(t, filepath.Join(run, "state.json")) + rd(t, filepath.Join(run, "events.jsonl"))
-	if strings.Contains(files, "MARKERSECRET") {
+	if strings.Contains(files, "MARKERSECRET") || strings.Contains(files, "OTPMARK123") {
 		t.Fatal("secret leaked in logs / state.json / events.jsonl")
 	}
 

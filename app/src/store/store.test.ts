@@ -6,7 +6,7 @@ import { bannerModel, createStore, previewImport, type Status } from "./index";
 const WG_PRIV = "A".repeat(43) + "=";
 const WG_PSK = "B".repeat(43) + "=";
 const status = (o: Partial<Status> = {}): Status => ({
-  state: "disarmed", profile: null, killswitch: false, lhost: null, scope: [], since: null,
+  state: "disarmed", profile: null, killswitch: false, lhost: null, lhost6: null, route_leaks: [], engagement: null, scope: [], since: null,
   reconnect: { attempt: 0, max: 10 }, interface: null, rx_bytes: 0, tx_bytes: 0, ...o,
 });
 const profile = (id: string, o: any = {}) => ({
