@@ -2,6 +2,8 @@ package state
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Chiloute/vpn-tui/daemon/internal/events"
+	"github.com/Chiloute/vpn-tui/daemon/internal/netinfo"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
 )
 
@@ -50,9 +53,10 @@ func (f *fakeFW) call(n, a string) error {
 	}
 	return nil
 }
-func (f *fakeFW) Lock(s Spec) error { return f.call("Lock", ips(s)) }
-func (f *fakeFW) Arm(s Spec) error  { return f.call("Arm", ips(s)+"@"+s.Iface) }
-func (f *fakeFW) Disarm() error     { return f.call("Disarm", "") }
+func (f *fakeFW) Lock(s Spec) error        { return f.call("Lock", ips(s)) }
+func (f *fakeFW) LockResolve(s Spec) error { return f.call("LockResolve", ips(s)) }
+func (f *fakeFW) Arm(s Spec) error         { return f.call("Arm", ips(s)+"@"+s.Iface) }
+func (f *fakeFW) Disarm() error            { return f.call("Disarm", "") }
 
 type fakeTun struct {
 	id   string
@@ -78,6 +82,9 @@ type fakeDrv struct {
 	fail    bool
 	learned []netip.Prefix
 	last    *fakeTun
+	lhost6  netip.Addr
+	warn    []string
+	secs    []Secrets
 }
 
 func (d *fakeDrv) Endpoints(context.Context, *profile.Profile) ([]Endpoint, error) {
@@ -87,8 +94,9 @@ func (d *fakeDrv) Up(_ context.Context, p *profile.Profile, s Secrets, _ []Endpo
 	if d.fail {
 		return nil, Info{}, errors.New("up failed")
 	}
+	d.secs = append(d.secs, s)
 	d.last = &fakeTun{id: p.ID, l: d.l, dead: make(chan struct{})}
-	return d.last, Info{Iface: "tun-" + p.ID, LHOST: netip.MustParseAddr("10.0.0.2"), Learned: d.learned}, nil
+	return d.last, Info{Iface: "tun-" + p.ID, LHOST: netip.MustParseAddr("10.0.0.2"), LHOST6: d.lhost6, Warnings: d.warn, Learned: d.learned}, nil
 }
 
 func prof(id string, ks bool) *profile.Profile {
@@ -322,7 +330,7 @@ func TestUpFromLockedReusesEndpoints(t *testing.T) {
 	if err := e.m.Up(ctx, p, Secrets{}); err != nil {
 		t.Fatal(err)
 	}
-	eq(t, e.l.get(), []string{"Lock(b:2.2.2.2)", "Lock(b:2.2.2.2)", "Arm(b:2.2.2.2@tun-b)"}) // union lock, then B's lock
+	eq(t, e.l.get(), []string{"LockResolve(b:2.2.2.2)", "Lock(b:2.2.2.2)", "Lock(b:2.2.2.2)", "Lock(b:2.2.2.2)", "Arm(b:2.2.2.2@tun-b)"}) // resolve lock, relock, union lock, then B's lock
 	// and a failure under lock never records disarmed over the live table
 	e.m.lockdown(spec, nil)
 	e.m.Drivers["openvpn"] = failEpsDrv{e.drv["openvpn"]}
@@ -338,6 +346,327 @@ func TestNoKillswitch(t *testing.T) {
 	}
 	eq(t, e.l.get(), nil)
 	if st := e.m.Status(); st.State != Armed || st.Killswitch {
+		t.Fatalf("%+v", st)
+	}
+}
+
+// nextEv returns the next event of the given kind, skipping the others.
+func nextEv(t *testing.T, ch <-chan events.Event, kind string) events.Event {
+	t.Helper()
+	for {
+		select {
+		case e := <-ch:
+			if e.Kind == kind {
+				return e
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("no %q event", kind)
+		}
+	}
+}
+
+func noEvent(t *testing.T, ch <-chan events.Event, kind string) {
+	t.Helper()
+	time.Sleep(50 * time.Millisecond)
+	for len(ch) > 0 {
+		if e := <-ch; e.Kind == kind {
+			t.Fatalf("unexpected %q event: %s", kind, e.Detail)
+		}
+	}
+}
+
+func TestUpRefusals(t *testing.T) {
+	e := setup(t)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	e.m.Now = func() time.Time { return now }
+	ctx := context.Background()
+	p := prof("a", true)
+	p.Killswitch.RequireScope = true
+	if err := e.m.Up(ctx, p, Secrets{}); !errors.Is(err, ErrScopeRequired) {
+		t.Fatal(err)
+	}
+	p.Scope.CIDRs = []string{"10.0.0.0/8"}
+	p.Engagement.NotBefore = "2026-06-02T00:00:00Z"
+	if err := e.m.Up(ctx, p, Secrets{}); !errors.Is(err, ErrOutsideEngagement) {
+		t.Fatal(err)
+	}
+	p.Engagement = profile.Engagement{NotAfter: "2026-05-31T00:00:00Z"}
+	if err := e.m.Up(ctx, p, Secrets{}); !errors.Is(err, ErrOutsideEngagement) {
+		t.Fatal(err)
+	}
+	if len(e.l.get()) != 0 || e.m.Status().State != Disarmed || e.m.Active() {
+		t.Fatalf("state touched: %v %+v", e.l.get(), e.m.Status())
+	}
+	p.Engagement = profile.Engagement{NotBefore: "2026-06-01T00:00:00Z", NotAfter: "2026-06-02T00:00:00Z"}
+	e.m.RouteLeaks = func([]netip.Prefix, string) []netinfo.Leak { return nil }
+	e.m.WatchRoutes = func(ctx context.Context) <-chan struct{} { return make(chan struct{}) }
+	if err := e.m.Up(ctx, p, Secrets{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUpDetailWarningsLHOST6(t *testing.T) {
+	e := setup(t)
+	e.drv["openvpn"].lhost6 = netip.MustParseAddr("fd00::2")
+	e.drv["openvpn"].warn = []string{"dns not applied"}
+	p := prof("a", true)
+	p.Scope.CIDRs = []string{"10.2.0.0/16", "10.1.0.0/16"}
+	e.m.RouteLeaks = func([]netip.Prefix, string) []netinfo.Leak { return nil }
+	e.m.WatchRoutes = func(ctx context.Context) <-chan struct{} { return make(chan struct{}) }
+	if err := e.m.Up(context.Background(), p, Secrets{}); err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.Sum256([]byte("10.1.0.0/16,10.2.0.0/16"))
+	want := "profile a active on tun-a lhost=10.0.0.2 lhost6=fd00::2 scope_sha256=" + hex.EncodeToString(h[:]) + " endpoints=1.1.1.1:1/udp"
+	if d := nextEv(t, e.ch, "up").Detail; d != want {
+		t.Fatalf("%q", d)
+	}
+	if d := nextEv(t, e.ch, "error").Detail; d != "dns not applied" {
+		t.Fatal(d)
+	}
+	if st := e.m.Status(); st.LHOST6 != "fd00::2" {
+		t.Fatalf("%+v", st)
+	}
+}
+
+func TestRouteLeaks(t *testing.T) {
+	e := setup(t)
+	var mu sync.Mutex
+	leaks := []netinfo.Leak{{Prefix: netip.MustParsePrefix("10.10.0.0/16"), Via: "wlan0"}}
+	sig := make(chan struct{})
+	e.m.RouteLeaks = func(_ []netip.Prefix, iface string) []netinfo.Leak {
+		mu.Lock()
+		defer mu.Unlock()
+		if iface != "tun-a" {
+			t.Error(iface)
+		}
+		return leaks
+	}
+	e.m.WatchRoutes = func(context.Context) <-chan struct{} { return sig }
+	p := prof("a", true)
+	p.Scope.CIDRs = []string{"10.10.0.0/16"}
+	if err := e.m.Up(context.Background(), p, Secrets{}); err != nil {
+		t.Fatal(err)
+	}
+	if d := nextEv(t, e.ch, "route_leak").Detail; d != "10.10.0.0/16 via wlan0" {
+		t.Fatal(d)
+	}
+	if st := e.m.Status(); len(st.RouteLeaks) != 1 {
+		t.Fatalf("%+v", st)
+	}
+	sig <- struct{}{} // unchanged: deduplicated
+	noEvent(t, e.ch, "route_leak")
+	mu.Lock()
+	leaks = nil
+	mu.Unlock()
+	sig <- struct{}{}
+	if d := nextEv(t, e.ch, "route_leak").Detail; d != "cleared" {
+		t.Fatal(d)
+	}
+	if st := e.m.Status(); len(st.RouteLeaks) != 0 {
+		t.Fatalf("%+v", st)
+	}
+	close(sig) // watcher dies without cancellation
+	if d := nextEv(t, e.ch, "error").Detail; !strings.Contains(d, "route watcher") {
+		t.Fatal(d)
+	}
+}
+
+func TestEgress(t *testing.T) {
+	e := setup(t)
+	p := prof("a", true)
+	p.Engagement.RecordEgress = true
+	if err := e.m.Up(context.Background(), p, Secrets{}); err != nil { // Egress nil: disabled
+		t.Fatal(err)
+	}
+	noEvent(t, e.ch, "egress")
+	e.m.Down()
+	e.m.Egress = func(_ context.Context, iface string) (string, error) { return "203.0.113.7", nil }
+	if err := e.m.Up(context.Background(), p, Secrets{}); err != nil {
+		t.Fatal(err)
+	}
+	if d := nextEv(t, e.ch, "egress").Detail; d != "203.0.113.7" {
+		t.Fatal(d)
+	}
+	e.m.Down()
+	e.m.Egress = func(ctx context.Context, _ string) (string, error) { return "", errors.New("boom") }
+	if err := e.m.Up(context.Background(), p, Secrets{}); err != nil {
+		t.Fatal(err)
+	}
+	if d := nextEv(t, e.ch, "error").Detail; !strings.Contains(d, "boom") {
+		t.Fatal(d)
+	}
+}
+
+// logEpsDrv logs Endpoints into the firewall log and can fail it.
+type logEpsDrv struct {
+	*fakeDrv
+	failEps bool
+}
+
+func (d logEpsDrv) Endpoints(ctx context.Context, p *profile.Profile) ([]Endpoint, error) {
+	d.l.add("Endpoints")
+	if d.failEps {
+		return nil, errors.New("dns down")
+	}
+	return d.fakeDrv.Endpoints(ctx, p)
+}
+
+func TestUpFromLockedResolvesUnderLockResolve(t *testing.T) {
+	e := setup(t)
+	d := logEpsDrv{fakeDrv: e.drv["openvpn"]}
+	e.m.Drivers["openvpn"] = d
+	s, spec := markerSession(&markerFile{Profile: "a", Endpoints: []Endpoint{{IP: netip.MustParseAddr("9.9.9.9"), Port: 1, Proto: "udp"}}})
+	e.m.lockdown(spec, s)
+	e.l.c = nil
+	if err := e.m.Up(context.Background(), prof("b", true), Secrets{}); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, e.l.get()[:3], []string{"LockResolve(a:9.9.9.9)", "Endpoints", "Lock(a:9.9.9.9+1.1.1.1)"})
+	noDisarm(t, e.l)
+
+	// resolution failure: relocked, still locked, never disarmed
+	e.m.lockdown(spec, s)
+	e.l.c = nil
+	d.failEps = true
+	e.m.Drivers["openvpn"] = d
+	if err := e.m.Up(context.Background(), prof("c", true), Secrets{}); err == nil {
+		t.Fatal("want error")
+	}
+	eq(t, e.l.get(), []string{"LockResolve(a:9.9.9.9)", "Endpoints", "Lock(a:9.9.9.9)"})
+	if e.m.Status().State != Locked {
+		t.Fatalf("%+v", e.m.Status())
+	}
+}
+
+func TestOTPNotKeptNoReconnect(t *testing.T) {
+	for _, ks := range []bool{true, false} {
+		r := newRig(t, 3)
+		if err := r.m.Up(context.Background(), prof("a", ks), Secrets{OTP: "123456"}); err != nil {
+			t.Fatal(err)
+		}
+		if r.d.secs[0].OTP != "123456" || r.m.sess.sec.OTP != "" {
+			t.Fatal("OTP must reach the driver and not be stored")
+		}
+		r.d.last().Down()
+		if d := nextEv(t, r.ch, "lock").Detail; d != "OTP required: run up again" {
+			t.Fatal(d)
+		}
+		want := Locked
+		if !ks {
+			want = Disarmed
+		}
+		wait(t, func() bool { return r.m.Status().State == want })
+		if n := r.d.ups.Load(); n != 1 {
+			t.Fatalf("ks=%v: %d ups", ks, n)
+		}
+		noDisarm(t, r.l)
+	}
+}
+
+func TestReconnectMonitorsAndWarnings(t *testing.T) {
+	r := newRig(t, 3)
+	r.d.warn = []string{"w1"}
+	leak := netinfo.Leak{Prefix: netip.MustParsePrefix("10.0.0.0/8"), Via: "eth0"}
+	var runs sync.WaitGroup
+	r.m.RouteLeaks = func([]netip.Prefix, string) []netinfo.Leak { return []netinfo.Leak{leak} }
+	r.m.WatchRoutes = func(ctx context.Context) <-chan struct{} {
+		runs.Add(1)
+		c := make(chan struct{})
+		go func() { <-ctx.Done(); runs.Done(); close(c) }()
+		return c
+	}
+	p := prof("a", true)
+	p.Scope.CIDRs = []string{"10.0.0.0/8"}
+	r.up(t, p)
+	nextEv(t, r.ch, "route_leak")
+	r.d.last().Down()
+	e := nextEv(t, r.ch, "up")
+	for !strings.Contains(e.Detail, "reconnected") {
+		e = nextEv(t, r.ch, "up")
+	}
+	if !strings.Contains(e.Detail, "reconnected on tun-a") || !strings.Contains(e.Detail, "scope_sha256=") {
+		t.Fatal(e.Detail)
+	}
+	nextEv(t, r.ch, "route_leak") // the new tunnel has its own monitor
+	r.m.Down()
+	runs.Wait() // every monitor stopped with its tunnel/session
+}
+
+// slowEpsDrv blocks Endpoints until released or cancelled; skip makes NeedsResolve false (literal IPs).
+type slowEpsDrv struct {
+	*fakeDrv
+	in      chan struct{}
+	release chan struct{}
+	skip    bool
+}
+
+func (d slowEpsDrv) Endpoints(ctx context.Context, p *profile.Profile) ([]Endpoint, error) {
+	if d.in != nil {
+		close(d.in)
+		select {
+		case <-d.release:
+		case <-ctx.Done():
+		}
+	}
+	return d.fakeDrv.Endpoints(ctx, p)
+}
+func (d slowEpsDrv) NeedsResolve(*profile.Profile) bool { return !d.skip }
+
+func (m *Manager) cur() *session { m.smu.Lock(); defer m.smu.Unlock(); return m.sess }
+
+func TestPanicOffDuringLockedResolve(t *testing.T) {
+	e := setup(t)
+	d := slowEpsDrv{fakeDrv: e.drv["openvpn"], in: make(chan struct{}), release: make(chan struct{})}
+	e.m.Drivers["openvpn"] = d
+	s, spec := markerSession(&markerFile{Profile: "a", Endpoints: []Endpoint{{IP: netip.MustParseAddr("9.9.9.9"), Port: 1, Proto: "udp"}}})
+	e.m.lockdown(spec, s)
+	e.l.c = nil
+	res := make(chan error, 1)
+	go func() { res <- e.m.Up(context.Background(), prof("b", true), Secrets{}) }()
+	<-d.in
+	if err := e.m.PanicOff(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-res; !errors.Is(err, ErrCancelled) {
+		t.Fatal(err)
+	}
+	eq(t, e.l.get(), []string{"LockResolve(a:9.9.9.9)", "Disarm()"})
+	if e.m.Status().State != Disarmed {
+		t.Fatalf("%+v", e.m.Status())
+	}
+}
+
+func TestUpFromLockedSkipsResolveForLiteralIPs(t *testing.T) {
+	e := setup(t)
+	e.m.Drivers["openvpn"] = slowEpsDrv{fakeDrv: e.drv["openvpn"], skip: true}
+	s, spec := markerSession(&markerFile{Profile: "a", Endpoints: []Endpoint{{IP: netip.MustParseAddr("9.9.9.9"), Port: 1, Proto: "udp"}}})
+	e.m.lockdown(spec, s)
+	e.l.c = nil
+	if err := e.m.Up(context.Background(), prof("b", true), Secrets{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range e.l.get() {
+		if strings.HasPrefix(c, "LockResolve") {
+			t.Fatal("unexpected LockResolve", e.l.get())
+		}
+	}
+}
+
+func TestRouteLeaksNotStoredWhenLocked(t *testing.T) {
+	e := setup(t)
+	e.m.RouteLeaks = func([]netip.Prefix, string) []netinfo.Leak {
+		e.m.set(Locked, e.m.cur()) // state flips between the lookup and the write
+		return []netinfo.Leak{{Prefix: netip.MustParsePrefix("10.0.0.0/8"), Via: "eth0"}}
+	}
+	e.m.WatchRoutes = func(context.Context) <-chan struct{} { return make(chan struct{}) }
+	p := prof("a", true)
+	p.Scope.CIDRs = []string{"10.0.0.0/8"}
+	if err := e.m.Up(context.Background(), p, Secrets{}); err != nil {
+		t.Fatal(err)
+	}
+	nextEv(t, e.ch, "route_leak")
+	if st := e.m.Status(); st.State != Locked || len(st.RouteLeaks) != 0 {
 		t.Fatalf("%+v", st)
 	}
 }

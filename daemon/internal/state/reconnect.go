@@ -115,6 +115,13 @@ func (m *Manager) watch(s *session) {
 			m.set(Reconnecting, d)
 		}
 		m.emit("drop", "tunnel dropped")
+		if s.otp { // one-time password: a retry could only fail
+			if !s.ks() {
+				m.set(Disarmed, nil)
+			}
+			m.emit("lock", "OTP required: run up again")
+			return
+		}
 		if s.sec == nil { // resumed after a daemon restart: cannot reconnect
 			if s.ks() {
 				m.emit("lock", noSecretsMsg)
@@ -165,7 +172,10 @@ func (m *Manager) reconnect(s *session) {
 				return
 			}
 			next := s.derive(tun)
-			next.iface, next.pid, next.lhost, next.scope = info.Iface, info.PID, "", nil
+			next.iface, next.pid, next.lhost, next.lhost6, next.scope = info.Iface, info.PID, "", "", nil
+			if info.LHOST6.IsValid() {
+				next.lhost6 = info.LHOST6.String()
+			}
 			if info.LHOST.IsValid() {
 				next.lhost = info.LHOST.String()
 			}
@@ -180,7 +190,11 @@ func (m *Manager) reconnect(s *session) {
 			}
 			m.set(Armed, next)
 			m.writeMarker(next)
-			m.emit("up", "profile "+s.p.ID+" reconnected on "+info.Iface)
+			m.emit("up", upDetail("reconnected", s.p, info, s.eps))
+			for _, w := range info.Warnings {
+				m.emit("error", w)
+			}
+			m.afterArm(next)
 			go m.watch(next)
 			done = true
 		})

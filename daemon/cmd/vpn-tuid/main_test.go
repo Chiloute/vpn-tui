@@ -77,9 +77,10 @@ func TestPanicOffNetns(t *testing.T) {
 
 type fakeFW struct{ calls []string }
 
-func (f *fakeFW) Lock(state.Spec) error { f.calls = append(f.calls, "Lock"); return nil }
-func (f *fakeFW) Arm(state.Spec) error  { f.calls = append(f.calls, "Arm"); return nil }
-func (f *fakeFW) Disarm() error         { f.calls = append(f.calls, "Disarm"); return nil }
+func (f *fakeFW) Lock(state.Spec) error        { f.calls = append(f.calls, "Lock"); return nil }
+func (f *fakeFW) Arm(state.Spec) error         { f.calls = append(f.calls, "Arm"); return nil }
+func (f *fakeFW) Disarm() error                { f.calls = append(f.calls, "Disarm"); return nil }
+func (f *fakeFW) LockResolve(state.Spec) error { f.calls = append(f.calls, "LockResolve"); return nil }
 
 type fakeTun struct{ dead chan struct{} }
 

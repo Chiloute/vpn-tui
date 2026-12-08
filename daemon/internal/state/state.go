@@ -4,6 +4,8 @@ package state
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +21,7 @@ import (
 
 	"github.com/Chiloute/vpn-tui/daemon/internal/events"
 	"github.com/Chiloute/vpn-tui/daemon/internal/health"
+	"github.com/Chiloute/vpn-tui/daemon/internal/netinfo"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
 )
 
@@ -31,6 +35,9 @@ const (
 var (
 	ErrAlreadyActive = errors.New("already active")
 	ErrCancelled     = errors.New("cancelled by panic-off/down")
+
+	ErrScopeRequired     = errors.New("scope required: killswitch.require_scope is set and scope.cidrs is empty")
+	ErrOutsideEngagement = errors.New("outside the engagement window")
 )
 
 type Endpoint struct {
@@ -63,6 +70,7 @@ type Spec struct {
 
 type Firewall interface {
 	Lock(Spec) error
+	LockResolve(Spec) error // lock that still lets DNS resolution through
 	Arm(Spec) error
 	Disarm() error
 }
@@ -83,6 +91,8 @@ type Status struct {
 	Profile    string
 	Killswitch bool
 	LHOST      string
+	LHOST6     string
+	RouteLeaks []string
 	Scope      []string
 	Since      *time.Time
 	Attempt    int
@@ -99,15 +109,18 @@ type Adopter interface {
 // NoopFirewall does nothing (real nftables arrives in phase 4).
 type NoopFirewall struct{}
 
-func (NoopFirewall) Lock(Spec) error { return nil }
-func (NoopFirewall) Arm(Spec) error  { return nil }
-func (NoopFirewall) Disarm() error   { return nil }
+func (NoopFirewall) Lock(Spec) error        { return nil }
+func (NoopFirewall) LockResolve(Spec) error { return nil }
+func (NoopFirewall) Arm(Spec) error         { return nil }
+func (NoopFirewall) Disarm() error          { return nil }
 
 type session struct {
 	p       *profile.Profile
 	eps     []Endpoint
 	iface   string
 	lhost   string
+	lhost6  string
+	otp     bool // the initial Up used a one-time password: no automatic reconnection
 	scope   []string
 	pid     int
 	tun     Tunnel // nil when the tunnel never came up or is dead
@@ -128,7 +141,7 @@ func (s *session) stop() { s.cancel() }
 
 // derive copies s with another tunnel (nil = dead), sharing ctx and secrets.
 func (s *session) derive(tun Tunnel) *session {
-	return &session{p: s.p, eps: s.eps, iface: s.iface, lhost: s.lhost, scope: s.scope, pid: s.pid,
+	return &session{p: s.p, eps: s.eps, iface: s.iface, lhost: s.lhost, lhost6: s.lhost6, otp: s.otp, scope: s.scope, pid: s.pid,
 		tun: tun, ctx: s.ctx, cancel: s.cancel, sec: s.sec, done: s.done}
 }
 
@@ -149,6 +162,11 @@ type Manager struct {
 	DeleteIface  func(string) error                               // used by Reconcile for orphan interfaces
 	PanicTimeout time.Duration                                    // bound on tunnel Down in PanicOff (default 3s)
 
+	Now         func() time.Time                                        // injectable clock (default time.Now)
+	RouteLeaks  func([]netip.Prefix, string) []netinfo.Leak             // default netinfo.RouteLeaks
+	WatchRoutes func(context.Context) <-chan struct{}                   // default netinfo.WatchRoutes
+	Egress      func(ctx context.Context, iface string) (string, error) // nil = disabled
+
 	attempt, max int                // protected by smu
 	gen          atomic.Int64       // bumped by every Up/Down/PanicOff; stale commits are dropped
 	upCancel     context.CancelFunc // protected by smu; aborts the driver Up in flight (Down/PanicOff)
@@ -158,6 +176,7 @@ type Manager struct {
 	sess  *session
 	state string
 	since time.Time
+	leaks []string // current route leaks; protected by smu
 }
 
 func (m *Manager) Active() bool {
@@ -182,6 +201,7 @@ func (m *Manager) Status() Status {
 	}
 	if s := m.sess; s != nil {
 		st.Profile, st.Killswitch, st.LHOST, st.Iface = s.p.ID, s.ks(), s.lhost, s.iface
+		st.LHOST6, st.RouteLeaks = s.lhost6, slices.Clone(m.leaks)
 		st.Scope = append(st.Scope, s.scope...)
 		if s.tun != nil {
 			st.Rx, st.Tx = s.tun.Stats()
@@ -197,6 +217,9 @@ func (m *Manager) set(state string, s *session) {
 		m.since = time.Now().UTC()
 	}
 	m.state, m.sess = state, s
+	if state != Armed {
+		m.leaks = nil
+	}
 	if state != Reconnecting { // counters are set by the reconnect loop before it enters this state
 		m.attempt, m.max = 0, 0
 	}
@@ -255,7 +278,149 @@ func union(a, b []Endpoint) []Endpoint {
 	return out
 }
 
+func (m *Manager) now() time.Time {
+	if m.Now != nil {
+		return m.Now()
+	}
+	return time.Now()
+}
+
+// checkUp refuses a profile whose scope or engagement window forbids connecting.
+func (m *Manager) checkUp(p *profile.Profile) error {
+	if p.Killswitch.RequireScope && len(p.Scope.CIDRs) == 0 {
+		return ErrScopeRequired
+	}
+	now := m.now()
+	for i, v := range []string{p.Engagement.NotBefore, p.Engagement.NotAfter} {
+		if v == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			return fmt.Errorf("%w: bad bound %q", ErrOutsideEngagement, v)
+		}
+		if (i == 0 && now.Before(t)) || (i == 1 && now.After(t)) {
+			return fmt.Errorf("%w (not_before=%q not_after=%q)", ErrOutsideEngagement, p.Engagement.NotBefore, p.Engagement.NotAfter)
+		}
+	}
+	return nil
+}
+
+// upDetail is the journaled description of a tunnel that came up.
+func upDetail(verb string, p *profile.Profile, info Info, eps []Endpoint) string {
+	addr := func(a netip.Addr) string {
+		if a.IsValid() {
+			return a.String()
+		}
+		return "-"
+	}
+	var es []string
+	for _, e := range eps {
+		es = append(es, fmt.Sprintf("%s/%s", netip.AddrPortFrom(e.IP, uint16(e.Port)), e.Proto))
+	}
+	cidrs := slices.Clone(p.Scope.CIDRs)
+	sort.Strings(cidrs)
+	h := sha256.Sum256([]byte(strings.Join(cidrs, ",")))
+	// scope_sha256 precedes endpoints: truncation can only cut the endpoint list.
+	d := fmt.Sprintf("profile %s %s on %s lhost=%s lhost6=%s scope_sha256=%s endpoints=%s",
+		p.ID, verb, info.Iface, addr(info.LHOST), addr(info.LHOST6), hex.EncodeToString(h[:]), strings.Join(es, ","))
+	if len(d) > 1024 {
+		d = d[:1024]
+	}
+	return d
+}
+
+// afterArm starts the per-tunnel route-leak monitor and the optional egress recording.
+func (m *Manager) afterArm(s *session) {
+	ctx, cancel := context.WithCancel(s.ctx)
+	go func() { // bound to the tunnel: a reconnection starts its own
+		select {
+		case <-s.tun.Dead():
+		case <-ctx.Done():
+		}
+		cancel()
+	}()
+	if m.Egress != nil && s.p.Engagement.RecordEgress {
+		go func() {
+			ectx, ecancel := context.WithTimeout(ctx, 5*time.Second)
+			defer ecancel()
+			ip, err := m.Egress(ectx, s.iface)
+			switch {
+			case ctx.Err() != nil:
+			case err != nil:
+				m.emit("error", "egress: "+err.Error())
+			default:
+				m.emit("egress", ip)
+			}
+		}()
+	}
+	var prefixes []netip.Prefix
+	for _, c := range s.p.Scope.CIDRs {
+		if pf, err := netip.ParsePrefix(c); err == nil {
+			prefixes = append(prefixes, pf)
+		}
+	}
+	if len(prefixes) > 0 {
+		go m.monitorRoutes(ctx, s, prefixes)
+	}
+}
+
+func (m *Manager) monitorRoutes(ctx context.Context, s *session, prefixes []netip.Prefix) {
+	iface := s.iface
+	rl, wr := m.RouteLeaks, m.WatchRoutes
+	if rl == nil {
+		rl = netinfo.RouteLeaks
+	}
+	if wr == nil {
+		wr = netinfo.WatchRoutes
+	}
+	var last string
+	check := func() {
+		var cur []string
+		for _, l := range rl(prefixes, iface) {
+			cur = append(cur, l.Prefix.String()+" via "+l.Via)
+		}
+		sort.Strings(cur)
+		key := strings.Join(cur, ", ")
+		if key == last || ctx.Err() != nil {
+			return
+		}
+		last = key
+		m.smu.Lock()
+		if m.state == Armed && m.sess != nil && m.sess.ctx == s.ctx { // never show leaks of a locked/replaced session
+			m.leaks = cur
+		}
+		m.smu.Unlock()
+		if key == "" {
+			key = "cleared"
+		} else if len(key) > 1024 {
+			key = key[:1024]
+		}
+		m.emit("route_leak", key)
+	}
+	w := wr(ctx)
+	check()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-w:
+			if !ok { // closed on subscription failure or end of ctx: callers must check ok
+				if ctx.Err() == nil {
+					m.emit("error", "route watcher stopped: route leaks are no longer monitored")
+				}
+				return
+			}
+			check()
+		}
+	}
+}
+
 func (m *Manager) Up(ctx context.Context, p *profile.Profile, sec Secrets) error {
+	if err := m.checkUp(p); err != nil {
+		m.emit("error", err.Error())
+		return err
+	}
 	gen := m.gen.Add(1)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -273,7 +438,42 @@ func (m *Manager) Up(ctx context.Context, p *profile.Profile, sec Secrets) error
 	if !ok {
 		return fmt.Errorf("no driver for type %q", p.Type)
 	}
-	eps, err := drv.Endpoints(ctx, p)
+	var (
+		eps []Endpoint
+		err error
+	)
+	if ns, ok := drv.(interface{ NeedsResolve(*profile.Profile) bool }); cur == Locked && (!ok || ns.NeedsResolve(p)) {
+		// M2: resolve through a lock that lets DNS out, never through a disarm
+		base := Spec{Profile: p}
+		if prev != nil {
+			base = Spec{Profile: prev.p, Iface: prev.iface, Endpoints: prev.eps}
+		}
+		if lerr := m.FW.LockResolve(base); lerr != nil {
+			m.emit("error", lerr.Error())
+			return lerr
+		}
+		rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
+		m.smu.Lock()
+		m.upCancel = rcancel // Down/PanicOff cut the resolution short
+		m.smu.Unlock()
+		eps, err = drv.Endpoints(rctx, p)
+		m.smu.Lock()
+		m.upCancel = nil
+		m.smu.Unlock()
+		rcancel()
+		if m.gen.Load() != gen { // PanicOff/Down ran meanwhile: never re-lock over their Disarm
+			return ErrCancelled
+		}
+		if err == nil {
+			base.Endpoints = union(base.Endpoints, eps)
+		}
+		if lerr := m.FW.Lock(base); lerr != nil {
+			m.emit("error", lerr.Error())
+			return lerr
+		}
+	} else {
+		eps, err = drv.Endpoints(ctx, p)
+	}
 	if err != nil && prev != nil && prev.p.ID == p.ID && len(prev.eps) > 0 {
 		eps, err = prev.eps, nil // the lock blocks DNS: reuse the endpoints resolved before it
 	}
@@ -285,7 +485,9 @@ func (m *Manager) Up(ctx context.Context, p *profile.Profile, sec Secrets) error
 		return m.fail(Disarmed, nil, err)
 	}
 	next := newSession(p, eps)
-	next.sec = &sec
+	stored := sec
+	stored.OTP = "" // single use: never kept for reconnection
+	next.sec, next.otp = &stored, sec.OTP != ""
 	locked := cur == Locked // did we leave a firewall lock in place?
 
 	if prev != nil {
@@ -295,6 +497,9 @@ func (m *Manager) Up(ctx context.Context, p *profile.Profile, sec Secrets) error
 			case <-prev.done:
 			case <-time.After(loopStopWait):
 			}
+		}
+		if m.gen.Load() != gen {
+			return ErrCancelled
 		}
 		if prev.ks() {
 			a := Spec{Profile: prev.p, Iface: prev.iface, Endpoints: union(prev.eps, eps)}
@@ -358,6 +563,9 @@ func (m *Manager) Up(ctx context.Context, p *profile.Profile, sec Secrets) error
 	if info.LHOST.IsValid() {
 		next.lhost = info.LHOST.String()
 	}
+	if info.LHOST6.IsValid() {
+		next.lhost6 = info.LHOST6.String()
+	}
 	for _, l := range info.Learned {
 		next.scope = append(next.scope, l.String())
 	}
@@ -374,10 +582,14 @@ func (m *Manager) Up(ctx context.Context, p *profile.Profile, sec Secrets) error
 	}
 	m.set(Armed, next)
 	m.writeMarker(next)
-	m.emit("up", "profile "+p.ID+" active on "+info.Iface)
+	m.emit("up", upDetail("active", p, info, eps))
 	if len(next.scope) > 0 {
 		m.emit("scope_learned", strings.Join(next.scope, ","))
 	}
+	for _, w := range info.Warnings {
+		m.emit("error", w)
+	}
+	m.afterArm(next)
 	go m.watch(next)
 	return nil
 }

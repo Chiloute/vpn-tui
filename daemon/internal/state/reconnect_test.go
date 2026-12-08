@@ -46,6 +46,8 @@ type scriptDrv struct {
 	adoptErr error
 	noEps    bool
 	block    chan struct{}
+	warn     []string
+	secs     []Secrets
 }
 
 func (d *scriptDrv) Endpoints(_ context.Context, p *profile.Profile) ([]Endpoint, error) {
@@ -55,6 +57,7 @@ func (d *scriptDrv) Up(_ context.Context, p *profile.Profile, s Secrets, _ []End
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.ups.Add(1)
+	d.secs = append(d.secs, s)
 	if len(d.tuns) > 0 || d.ups.Load() > 1 { // first Up is the initial one in most tests; see failAfterFirst
 		if d.failures > 0 {
 			d.failures--
@@ -64,7 +67,7 @@ func (d *scriptDrv) Up(_ context.Context, p *profile.Profile, s Secrets, _ []End
 	t := newTun()
 	t.block = d.block
 	d.tuns = append(d.tuns, t)
-	return t, Info{Iface: "tun-" + p.ID, LHOST: netip.MustParseAddr("10.0.0.2")}, nil
+	return t, Info{Iface: "tun-" + p.ID, LHOST: netip.MustParseAddr("10.0.0.2"), Warnings: d.warn}, nil
 }
 func (d *scriptDrv) Adopt(_ context.Context, p *profile.Profile, iface string, pid int) (Tunnel, Info, error) {
 	if d.adoptErr != nil {
