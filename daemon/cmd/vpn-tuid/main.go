@@ -24,6 +24,7 @@ import (
 	"github.com/Chiloute/vpn-tui/daemon/internal/driver"
 	"github.com/Chiloute/vpn-tui/daemon/internal/events"
 	"github.com/Chiloute/vpn-tui/daemon/internal/health"
+	"github.com/Chiloute/vpn-tui/daemon/internal/isolate"
 	"github.com/Chiloute/vpn-tui/daemon/internal/kernel"
 	"github.com/Chiloute/vpn-tui/daemon/internal/nft"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
@@ -116,6 +117,7 @@ func (o opts) manager(store *profile.Store, be dns.Backend) *state.Manager {
 		StatePath:   filepath.Join(o.runDir, "state.json"),
 		MarkerPath:  o.marker,
 		DeleteIface: kernel.DeleteIface,
+		Exec:        isolate.New(),
 	}
 	if o.egressURL != "" {
 		m.Egress = egressFetch(o.egressURL, bindToDevice)

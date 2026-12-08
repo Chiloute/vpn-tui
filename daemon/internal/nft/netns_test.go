@@ -8,16 +8,48 @@ package nft
 
 import (
 	"net"
+	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/Chiloute/vpn-tui/daemon/internal/isolate"
 	"github.com/Chiloute/vpn-tui/daemon/internal/state"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 )
+
+// TestMain re-executes the tests in a network namespace of their own when it can: packages run in
+// parallel and would otherwise share (and keep flushing) the one table of `unshare -Urn go test ./...`.
+func TestMain(m *testing.M) {
+	if os.Getenv("VPNTUI_PRIVATE_NETNS") == "" {
+		c := exec.Command("/proc/self/exe", os.Args[1:]...)
+		c.Env = append(os.Environ(), "VPNTUI_PRIVATE_NETNS=1")
+		c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+		c.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNET}
+		if err := c.Start(); err == nil {
+			err = c.Wait()
+			if ee, ok := err.(*exec.ExitError); ok {
+				os.Exit(ee.ExitCode())
+			}
+			os.Exit(btoi(err != nil))
+		} // no right to create a namespace: run here, the tests skip without CAP_NET_ADMIN
+	}
+	os.Exit(m.Run())
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
 
 func needNetns(t *testing.T) {
 	t.Helper()
@@ -271,5 +303,123 @@ func TestNATChain(t *testing.T) {
 	}
 	if got := nftRun(t, "list", "table", "inet", TableName); !strings.Contains(got, "type nat hook postrouting") || !strings.Contains(got, `oifname "tun0" masquerade`) {
 		t.Errorf("nat chain missing:\n%s", got)
+	}
+}
+
+func txPackets(t *testing.T, name string) uint64 {
+	t.Helper()
+	l, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l.Attrs().Statistics.TxPackets
+}
+
+// TestBehaviorExec: a child namespace wired like vpntui-exec reaches the scope through the tunnel
+// only; neither the other interfaces nor the host itself are reachable from it.
+func TestBehaviorExec(t *testing.T) {
+	needNetns(t)
+	t.Cleanup(func() { DeleteTable() })
+	dummy(t, "tun0", "10.10.0.1/16")
+	dummy(t, "eth0", "203.0.113.1/24")
+	dummy(t, "eth1", "10.20.0.1/16")
+
+	// the child namespace, created on a throwaway thread
+	var child netns.NsHandle
+	done := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread() // never unlocked: the thread dies with the goroutine
+		origin, err := netns.Get()
+		if err == nil {
+			child, err = netns.New()
+			if err == nil {
+				err = netns.Set(origin)
+			}
+		}
+		done <- err
+	}()
+	if err := <-done; err != nil {
+		t.Skipf("netns: %v", err)
+	}
+	defer child.Close()
+	if err := isolate.Wire(child, "tun0"); err != nil {
+		t.Fatal(err)
+	}
+	defer netlink.LinkDel(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: isolate.HostIface}})
+
+	// send runs in the child namespace
+	send := func(addr string) {
+		res := make(chan error, 1)
+		go func() {
+			runtime.LockOSThread()
+			if err := netns.Set(child); err != nil {
+				res <- err
+				return
+			}
+			c, err := net.Dial("udp", addr)
+			if err == nil {
+				_, err = c.Write([]byte("x"))
+				c.Close()
+			}
+			res <- err
+		}()
+		<-res // errors are irrelevant: what counts is what leaves the host
+	}
+	host, err := net.ListenPacket("udp", ":51820") // the host side: must stay unreachable
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	heard := func() bool {
+		host.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		_, _, err := host.ReadFrom(make([]byte, 8))
+		return err == nil
+	}
+	s := spec(true, false, false, []string{"10.10.0.0/16", "10.20.0.0/16"}, nil, state.Endpoint{IP: netip4("203.0.113.7"), Port: 51820, Proto: "udp"})
+	s.Iface = "tun0"
+	fw := New()
+	if err := fw.Arm(s); err != nil { // control: without ExecIface the host answers its neighbour
+		t.Fatal(err)
+	}
+	send("10.231.0.1:51820")
+	if !heard() {
+		t.Fatal("control: the host should hear the namespace without exec rules")
+	}
+	s.ExecIface = isolate.HostIface
+	if err := fw.Arm(s); err != nil {
+		t.Fatal(err)
+	}
+	tun0, eth0, eth1 := txPackets(t, "tun0"), txPackets(t, "eth0"), txPackets(t, "eth1")
+	send("10.10.0.5:51820")
+	if got := txPackets(t, "tun0"); got <= tun0 {
+		t.Errorf("the namespace does not reach the scope through the tunnel (tx %d)", got)
+	}
+	for _, a := range []string{"10.20.0.5:51820", "203.0.113.7:51820", "198.51.100.9:53"} {
+		send(a)
+	}
+	for _, a := range []string{"10.231.0.1:51820", "10.10.0.1:51820", "203.0.113.1:51820"} { // the host's own addresses
+		send(a)
+		if heard() {
+			t.Errorf("the host heard the namespace on %s", a)
+		}
+	}
+	if txPackets(t, "eth0") != eth0 || txPackets(t, "eth1") != eth1 {
+		t.Error("the namespace left through another interface than the tunnel")
+	}
+	s.Profile.Scope.Forbidden = []string{"10.10.9.0/24"} // forbidden stays dropped through the tunnel
+	if err := fw.Arm(s); err != nil {
+		t.Fatal(err)
+	}
+	tun0 = txPackets(t, "tun0")
+	send("10.10.9.5:51820")
+	if txPackets(t, "tun0") != tun0 {
+		t.Error("forbidden host reachable from the namespace")
+	}
+	if err := fw.Lock(s); err != nil { // locked: nothing at all
+		t.Fatal(err)
+	}
+	send("10.10.0.5:51820")
+	if txPackets(t, "tun0") != tun0 {
+		t.Error("the namespace reaches the tunnel while locked")
 	}
 }

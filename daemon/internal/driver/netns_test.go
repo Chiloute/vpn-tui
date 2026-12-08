@@ -6,10 +6,12 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -79,6 +81,27 @@ func TestWatchHandshake(t *testing.T) {
 	if !dies(dead) {
 		t.Fatal("stale handshake + traffic not detected")
 	}
+}
+
+// TestMain re-executes the tests in a network namespace of their own when it can: packages run in
+// parallel and would otherwise share the interfaces and the table of `unshare -Urn go test ./...`.
+func TestMain(m *testing.M) {
+	if os.Getenv("VPNTUI_PRIVATE_NETNS") == "" {
+		c := exec.Command("/proc/self/exe", os.Args[1:]...)
+		c.Env = append(os.Environ(), "VPNTUI_PRIVATE_NETNS=1")
+		c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+		c.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNET}
+		if err := c.Start(); err == nil {
+			if err := c.Wait(); err != nil {
+				if ee, ok := err.(*exec.ExitError); ok {
+					os.Exit(ee.ExitCode())
+				}
+				os.Exit(1)
+			}
+			os.Exit(0)
+		} // no right to create a namespace: run here, the tests skip without CAP_NET_ADMIN
+	}
+	os.Exit(m.Run())
 }
 
 func needNetns(t *testing.T) {

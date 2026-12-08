@@ -70,7 +70,11 @@ func (t *fakeTun) Down() error {
 	if t.err != nil {
 		return t.err
 	}
-	close(t.dead)
+	select {
+	case <-t.dead:
+	default:
+		close(t.dead)
+	}
 	return nil
 }
 func (t *fakeTun) Dead() <-chan struct{}   { return t.dead }
@@ -672,5 +676,178 @@ func TestRouteLeaksNotStoredWhenLocked(t *testing.T) {
 	nextEv(t, e.ch, "route_leak")
 	if st := e.m.Status(); st.State != Locked || len(st.RouteLeaks) != 0 {
 		t.Fatalf("%+v", st)
+	}
+}
+
+type fakeExec struct {
+	l       *log
+	failing bool
+	tdErr   bool
+	off     bool
+}
+
+func (f *fakeExec) Setup(tun string, dns []string) error {
+	f.l.add("Setup(" + tun + "," + strings.Join(dns, "+") + ")")
+	if f.failing {
+		return errors.New("setup")
+	}
+	return nil
+}
+func (f *fakeExec) Teardown() error {
+	f.l.add("Teardown")
+	if f.tdErr {
+		return errors.New("stuck")
+	}
+	return nil
+}
+func (f *fakeExec) DisableForwarding(i string) error { f.l.add("NoFwd(" + i + ")"); return nil }
+func (f *fakeExec) Available() bool                  { return !f.off }
+
+type specFW struct {
+	*fakeFW
+	last, lastLock Spec
+}
+
+func (f *specFW) Lock(s Spec) error { f.lastLock = s; return f.fakeFW.Lock(s) }
+
+func (f *specFW) Arm(s Spec) error { f.last = s; return f.fakeFW.Arm(s) }
+
+func TestExecPrepare(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	if _, err := e.m.ExecPrepare(); !errors.Is(err, ErrExecUnavailable) {
+		t.Fatalf("no ExecHost: %v", err)
+	}
+	fx := &fakeExec{l: e.l}
+	sfw := &specFW{fakeFW: e.fw}
+	e.m.Exec, e.m.FW = fx, sfw
+	if _, err := e.m.ExecPrepare(); !errors.Is(err, ErrExecNotArmed) {
+		t.Fatalf("disarmed: %v", err)
+	}
+	p := prof("a", false)
+	if err := e.m.Up(ctx, p, Secrets{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.m.ExecPrepare(); !errors.Is(err, ErrExecNotArmed) {
+		t.Fatalf("armed without kill switch: %v", err)
+	}
+	if err := e.m.Down(); err != nil {
+		t.Fatal(err)
+	}
+
+	p = prof("a", true)
+	p.DNS.Servers = []string{"10.0.0.53"}
+	if err := e.m.Up(ctx, p, Secrets{}); err != nil {
+		t.Fatal(err)
+	}
+	e.l.c = nil
+	dns, err := e.m.ExecPrepare()
+	if err != nil || len(dns) != 1 || dns[0] != "10.0.0.53" || sfw.last.ExecIface != ExecIface {
+		t.Fatalf("prepare: %v %v %+v", dns, err, sfw.last)
+	}
+	eq(t, e.l.get(), []string{"Arm(a:1.1.1.1@" + e.m.Status().Iface + ")", "Setup(" + e.m.Status().Iface + ",10.0.0.53)"}) // rules before the namespace
+	if in := e.m.Inspect(); in.Spec.ExecIface != ExecIface {
+		t.Errorf("Inspect hides the exec rules: %+v", in.Spec)
+	}
+	e.l.c = nil
+	if d2, err := e.m.ExecPrepare(); err != nil || len(d2) != 1 || len(e.l.get()) != 0 { // already prepared: nothing redone
+		t.Fatalf("second prepare: %v %v %v", d2, err, e.l.get())
+	}
+
+	// the namespace goes with the armed state: drop (lock), down, panic-off, reconcile
+	e.l.c = nil
+	close(e.drv["openvpn"].last.dead)
+	for deadline := time.Now().Add(2 * time.Second); e.m.Status().State != Locked && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if got := strings.Join(e.l.get(), " "); !strings.Contains(got, "Teardown") {
+		t.Errorf("lock kept the namespace: %s", got)
+	}
+	if in := e.m.Inspect(); in.Spec.ExecIface != "" {
+		t.Error("locked spec still carries ExecIface")
+	}
+	e.l.c = nil
+	if err := e.m.Down(); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.l.get(); got[len(got)-1] != "Disarm()" || !strings.Contains(strings.Join(got, " "), "Teardown Disarm") {
+		t.Errorf("down must tear the namespace down before disarming: %v", got)
+	}
+	e.l.c = nil
+	if err := e.m.PanicOff(); err != nil || !strings.Contains(strings.Join(e.l.get(), " "), "Teardown Disarm") {
+		t.Errorf("panic-off: %v %v", err, e.l.get())
+	}
+	e.l.c = nil
+	e.m.Reconcile(ctx, fakeKernel{}, nil)
+	if got := e.l.get(); len(got) == 0 || got[0] != "Teardown" {
+		t.Errorf("reconcile must remove an orphan namespace first: %v", got)
+	}
+
+	// a failing Setup is rolled back: namespace removed, plain rules restored
+	fx.failing = true
+	if err := e.m.Up(ctx, p, Secrets{}); err != nil {
+		t.Fatal(err)
+	}
+	e.l.c = nil
+	if _, err := e.m.ExecPrepare(); err == nil {
+		t.Fatal("setup error not reported")
+	}
+	ifc := e.m.Status().Iface
+	eq(t, e.l.get(), []string{"Arm(a:1.1.1.1@" + ifc + ")", "Setup(" + ifc + ",10.0.0.53)", "Teardown", "Arm(a:1.1.1.1@" + ifc + ")"})
+	if sfw.last.ExecIface != "" || e.m.Inspect().Spec.ExecIface != "" {
+		t.Error("plain rules not restored after a failed Setup")
+	}
+
+	// a namespace that cannot be removed keeps the lock: down and panic-off never disarm over it
+	fx.failing = false
+	if _, err := e.m.ExecPrepare(); err != nil {
+		t.Fatal(err)
+	}
+	fx.tdErr = true
+	e.l.c = nil
+	if err := e.m.Down(); err == nil || e.m.Status().State != Locked {
+		t.Fatalf("down over a stuck namespace: %v %s", err, e.m.Status().State)
+	}
+	if strings.Contains(strings.Join(e.l.get(), " "), "Disarm") {
+		t.Errorf("disarmed over a stuck namespace: %v", e.l.get())
+	}
+	e.l.c = nil
+	if err := e.m.PanicOff(); err == nil || e.m.Status().State != Locked || strings.Contains(strings.Join(e.l.get(), " "), "Disarm") {
+		t.Errorf("panic-off over a stuck namespace: %v %s %v", err, e.m.Status().State, e.l.get())
+	}
+	fx.tdErr = false
+	if err := e.m.Down(); err != nil {
+		t.Fatal(err)
+	}
+
+	// no capability: unavailable
+	fx.off = true
+	if _, err := e.m.ExecPrepare(); !errors.Is(err, ErrExecUnavailable) {
+		t.Errorf("without CAP_SYS_ADMIN: %v", err)
+	}
+}
+
+func TestExecStuckKeepsRules(t *testing.T) {
+	e := setup(t)
+	fx := &fakeExec{l: e.l, failing: true, tdErr: true}
+	sfw := &specFW{fakeFW: e.fw}
+	e.m.Exec, e.m.FW = fx, sfw
+	p := prof("a", true)
+	if err := e.m.Up(context.Background(), p, Secrets{}); err != nil {
+		t.Fatal(err)
+	}
+	e.l.c = nil
+	if _, err := e.m.ExecPrepare(); err == nil || e.m.Status().State != Locked {
+		t.Fatalf("setup+teardown failure must lock: %v %s", err, e.m.Status().State)
+	}
+	if got := strings.Join(e.l.get(), " "); strings.Contains(got, "Arm(") && strings.LastIndex(got, "Arm(") > strings.Index(got, "Teardown") {
+		t.Errorf("plain rules re-armed over a namespace that could not be removed: %s", got)
+	}
+	if !e.m.execStuck.Load() {
+		t.Error("stuck namespace not remembered")
+	}
+	if sfw.lastLock.ExecIface != ExecIface {
+		t.Errorf("lock lost the vpte0 rules while the namespace is stuck: %+v", sfw.lastLock)
 	}
 }

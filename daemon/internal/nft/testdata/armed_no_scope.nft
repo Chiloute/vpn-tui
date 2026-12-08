@@ -9,6 +9,7 @@ table inet vpn_tui {
 	}
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
+		iifname "tun0" ct state invalid,new drop
 		oifname "tun0" accept
 		meta nfproto ipv6 drop
 		drop

@@ -267,6 +267,17 @@
     "params_down": { "$ref": "#/$defs/params_empty" },
     "result_down": { "$ref": "#/$defs/result_ack" },
 
+    "params_exec_prepare": { "$ref": "#/$defs/params_empty" },
+    "result_exec_prepare": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["netns", "dns"],
+      "properties": {
+        "netns": { "const": "vpntui-exec" },
+        "dns": { "type": "array", "maxItems": 8, "items": { "type": "string", "maxLength": 45, "pattern": "^[0-9a-fA-F:.]+$" }, "description": "Resolvers written to /etc/netns/vpntui-exec/resolv.conf (IPv4 only; empty: none known)." }
+      }
+    },
+
     "params_panic_off": { "$ref": "#/$defs/params_empty" },
     "result_panic_off": { "$ref": "#/$defs/result_ack" },
 
@@ -336,7 +347,7 @@
     },
 
     "method": {
-      "enum": ["status", "list", "up", "down", "panic_off", "profile_import", "profile_update", "profile_delete", "scope_learn_accept", "events_subscribe", "logs", "diagnostics"]
+      "enum": ["status", "list", "up", "down", "panic_off", "profile_import", "profile_update", "profile_delete", "scope_learn_accept", "events_subscribe", "logs", "diagnostics", "exec_prepare"]
     },
     "request_id": { "oneOf": [{ "type": "integer" }, { "type": "string", "maxLength": 64 }] },
     "request": {
@@ -361,7 +372,8 @@
         { "if": { "properties": { "method": { "const": "scope_learn_accept" } } }, "then": { "required": ["params"], "properties": { "params": { "$ref": "#/$defs/params_scope_learn_accept" } } } },
         { "if": { "properties": { "method": { "const": "events_subscribe" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/params_events_subscribe" } } } },
         { "if": { "properties": { "method": { "const": "logs" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/params_logs" } } } },
-        { "if": { "properties": { "method": { "const": "diagnostics" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/params_diagnostics" } } } }
+        { "if": { "properties": { "method": { "const": "diagnostics" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/params_diagnostics" } } } },
+        { "if": { "properties": { "method": { "const": "exec_prepare" } } }, "then": { "properties": { "params": { "$ref": "#/$defs/params_exec_prepare" } } } }
       ]
     },
     "error": {

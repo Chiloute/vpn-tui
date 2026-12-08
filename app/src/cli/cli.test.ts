@@ -730,3 +730,69 @@ test("report: truncation warning, bad since, conflicting formats", async () => {
   expect((await run(["report", "--since", "zz"])).code).toBe(1);
   expect((await run(["report", "--csv", "--json"])).code).toBe(1);
 });
+
+// ---- exec ----
+const prepared = { netns: "vpntui-exec", dns: ["10.8.0.1"] };
+async function runExec(args: string[], extra: Partial<IO> = {}) {
+  const argvs: string[][] = [];
+  let out = "", err = "";
+  const code = await main(args, {
+    out: (s) => (out += s), err: (s) => (err += s),
+    which: (b) => `/bin/${b}`, ids: { uid: 1000, gid: 100 },
+    spawn: async (a) => (argvs.push(a), 7),
+    ...extra,
+  }, sock);
+  return { code, out, err, argvs };
+}
+
+test("exec: exact argv, command options untouched, exit code propagated", async () => {
+  await serve(ok(prepared));
+  const r = await runExec(["exec", "--", "nmap", "-sS", "-p", "80", "10.10.0.5"]);
+  expect(r.code).toBe(7);
+  expect(r.argvs).toEqual([["sudo", "ip", "netns", "exec", "vpntui-exec", "setpriv", "--reuid=1000", "--regid=100", "--init-groups", "--no-new-privs", "--bounding-set=-all", "--", "nmap", "-sS", "-p", "80", "10.10.0.5"]]);
+  expect(JSON.parse(received[0]!).method).toBe("exec_prepare");
+  expect(r.err).toBe("");
+  // without `--`, the command's own flags are still its own
+  expect((await runExec(["exec", "curl", "-v", "x"])).argvs[0]!.slice(-3)).toEqual(["curl", "-v", "x"]);
+});
+
+test("exec --root keeps root (no setpriv)", async () => {
+  await serve(ok(prepared));
+  const r = await runExec(["exec", "--root", "--", "nmap", "-sS", "10.10.0.5"], { which: (b) => (b === "setpriv" ? null : `/bin/${b}`) });
+  expect(r.argvs).toEqual([["sudo", "ip", "netns", "exec", "vpntui-exec", "nmap", "-sS", "10.10.0.5"]]);
+});
+
+test("exec: missing tool, no command, daemon refusals", async () => {
+  await serve(ok(prepared));
+  const m = await runExec(["exec", "id"], { which: (b) => (b === "sudo" ? null : `/bin/${b}`) });
+  expect(m.code).toBe(1);
+  expect(m.err).toContain("exec: sudo not found in PATH");
+  expect(m.argvs).toEqual([]);
+  expect(received).toEqual([]); // nothing asked of the daemon
+  expect((await runExec(["exec", "--"])).code).toBe(1);
+  server?.close();
+  await serve((req) => ({ jsonrpc: "2.0", id: req.id, error: { code: -32003, message: "not_implemented" } }));
+  const u = await runExec(["exec", "id"]);
+  expect(u.code).toBe(1);
+  expect(u.err).toContain("services.vpn-tui.exec.enable");
+  server?.close();
+  await serve((req) => ({ jsonrpc: "2.0", id: req.id, error: { code: -32603, message: "exec: exec needs an armed tunnel with the kill switch enabled" } }));
+  const n = await runExec(["exec", "id"]);
+  expect(n.code).toBe(3);
+  expect(n.err).toContain("armed tunnel");
+  expect(n.argvs).toEqual([]);
+});
+
+test("exec: another namespace name from the daemon is never entered (rejected by the client contract check)", async () => {
+  await serve(ok({ netns: "init", dns: [] }));
+  const r = await runExec(["exec", "id"]);
+  expect(r.code).toBe(3);
+  expect(r.argvs).toEqual([]);
+});
+
+test("exec: no DNS -> warning, still runs", async () => {
+  await serve(ok({ netns: "vpntui-exec", dns: [] }));
+  const r = await runExec(["exec", "id"]);
+  expect(r.code).toBe(7);
+  expect(r.err).toContain("names will not resolve");
+});

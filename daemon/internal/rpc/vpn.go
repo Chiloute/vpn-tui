@@ -39,7 +39,7 @@ func (s *Server) vpnMethod(method string, raw json.RawMessage) (res any, e *rpcE
 		return s.status(), nil, true
 	case "diagnostics":
 		return s.diagnostics(), nil, true
-	case "up", "down", "panic_off", "logs", "events_subscribe", "scope_learn_accept":
+	case "up", "down", "panic_off", "logs", "events_subscribe", "scope_learn_accept", "exec_prepare":
 	default:
 		return nil, nil, false
 	}
@@ -76,6 +76,16 @@ func (s *Server) vpnMethod(method string, raw json.RawMessage) (res any, e *rpcE
 			return nil, connErr(err), true
 		}
 		return map[string]any{"ok": true}, nil, true
+	case "exec_prepare":
+		dns, err := s.Mgr.ExecPrepare()
+		switch {
+		case errors.Is(err, state.ErrExecUnavailable):
+			return notImpl()
+		case err != nil:
+			slog.Error("exec_prepare", "err", err)
+			return nil, &rpcError{-32603, "exec: " + trunc(err.Error())}, true
+		}
+		return map[string]any{"netns": state.ExecNetns, "dns": dns}, nil, true
 	case "panic_off":
 		if err := s.Mgr.PanicOff(); err != nil {
 			return nil, connErr(err), true

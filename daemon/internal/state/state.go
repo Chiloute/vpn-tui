@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -72,6 +73,7 @@ type Spec struct {
 	Profile   *profile.Profile
 	Iface     string
 	Endpoints []Endpoint
+	ExecIface string // host end of the exec namespace veth ("" = no exec isolation)
 }
 
 type Firewall interface {
@@ -80,6 +82,24 @@ type Firewall interface {
 	Arm(Spec) error
 	Disarm() error
 }
+
+// ExecHost builds and removes the isolated namespace of `vpn-tui exec` (package isolate).
+type ExecHost interface {
+	Setup(tunIface string, dns []string) error
+	Teardown() error // idempotent; also turns the forwarding Setup enabled off
+	Available() bool // false: the daemon cannot create namespaces (no CAP_SYS_ADMIN)
+}
+
+// ExecIface is the host end of the exec namespace veth; ExecNetns the namespace name.
+const (
+	ExecIface = "vpte0"
+	ExecNetns = "vpntui-exec"
+)
+
+var (
+	ErrExecUnavailable = errors.New("exec isolation is not available on this daemon")
+	ErrExecNotArmed    = errors.New("exec needs an armed tunnel with the kill switch enabled")
+)
 
 type Tunnel interface {
 	Down() error
@@ -150,6 +170,9 @@ func (m *Manager) Inspect() Inspection {
 	if s != nil {
 		if in.Rules {
 			in.Spec = Spec{Profile: s.p, Iface: s.iface, Endpoints: s.eps}
+			if m.execOn && in.Mode == Armed {
+				in.Spec.ExecIface = ExecIface
+			}
 		}
 		if d, ok := s.tun.(Diagnoser); ok {
 			in.TunnelDiag = d.Diag()
@@ -217,6 +240,7 @@ type Manager struct {
 	Sleep        func(ctx context.Context, d time.Duration) error // injectable; default is a ctx-aware timer
 	MarkerPath   string                                           // persistent armed marker (no secrets)
 	DeleteIface  func(string) error                               // used by Reconcile for orphan interfaces
+	Exec         ExecHost                                         // nil: exec_prepare unavailable
 	PanicTimeout time.Duration                                    // bound on tunnel Down in PanicOff (default 3s)
 
 	Now         func() time.Time                                        // injectable clock (default time.Now)
@@ -234,6 +258,11 @@ type Manager struct {
 	state string
 	since time.Time
 	leaks []string // current route leaks; protected by smu
+
+	execOn  bool     // the exec namespace exists and the firewall lets it out; protected by smu
+	execDNS []string // resolvers written for it
+	// execStuck: the last teardown failed, the namespace may still exist: locks keep the vpte0 rules.
+	execStuck atomic.Bool
 }
 
 func (m *Manager) Active() bool {
@@ -276,6 +305,21 @@ func (m *Manager) set(state string, s *session) {
 	m.state, m.sess = state, s
 	if state != Armed {
 		m.leaks = nil
+		if m.execOn { // the namespace never outlives the armed tunnel
+			m.execOn = false
+			if err := m.execTeardown(); err != nil {
+				m.emitLocked("error", "exec teardown: "+err.Error())
+				if state == Locked { // Locked mode also drops vpte0 towards the host (input)
+					sp := Spec{Profile: lockStub(""), ExecIface: ExecIface}
+					if s != nil {
+						sp = Spec{Profile: s.p, Iface: s.iface, Endpoints: s.eps, ExecIface: ExecIface}
+					}
+					if lerr := m.FW.Lock(sp); lerr != nil {
+						m.emitLocked("error", lerr.Error())
+					}
+				}
+			}
+		}
 	}
 	if state != Reconnecting { // counters are set by the reconnect loop before it enters this state
 		m.attempt, m.max = 0, 0
@@ -289,6 +333,19 @@ func (m *Manager) set(state string, s *session) {
 			m.emitLocked("error", "persist state: "+err.Error())
 		}
 	}
+}
+
+// execTeardown removes the exec namespace; callable with or without smu held.
+func (m *Manager) execTeardown() error {
+	if m.Exec == nil {
+		return nil
+	}
+	err := m.Exec.Teardown()
+	if err != nil {
+		slog.Error("exec teardown", "err", err)
+	}
+	m.execStuck.Store(err != nil)
+	return err
 }
 
 func (m *Manager) emit(kind, detail string) {
@@ -656,6 +713,53 @@ func (m *Manager) Up(ctx context.Context, p *profile.Profile, sec Secrets) error
 	return nil
 }
 
+// ExecPrepare makes the exec namespace ready and lets it out through the tunnel only: it re-arms
+// the firewall with ExecIface. It returns the resolvers written to the namespace's resolv.conf
+// (the ones the tunnel applied, else the profile's). Idempotent while armed; the namespace
+// disappears with the armed state (Down, PanicOff, lock, profile switch).
+func (m *Manager) ExecPrepare() ([]string, error) {
+	if m.Exec == nil || !m.Exec.Available() {
+		return nil, ErrExecUnavailable
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.smu.Lock()
+	s, st, on, dns := m.sess, m.state, m.execOn, slices.Clone(m.execDNS)
+	m.smu.Unlock()
+	if st != Armed || s == nil || s.tun == nil || !s.ks() {
+		return nil, ErrExecNotArmed
+	}
+	if on { // already prepared: nothing to redo
+		return append([]string{}, dns...), nil
+	}
+	dns = slices.Clone(s.p.DNS.Servers)
+	if d, ok := s.tun.(Diagnoser); ok {
+		if p := d.Diag().DNS.Servers; len(p) > 0 {
+			dns = slices.Clone(p)
+		}
+	}
+	base := Spec{Profile: s.p, Iface: s.iface, Endpoints: s.eps}
+	// Rules first: the namespace must never exist without its firewall.
+	if err := m.FW.Arm(Spec{Profile: s.p, Iface: s.iface, Endpoints: s.eps, ExecIface: ExecIface}); err != nil {
+		m.emit("error", "exec: "+err.Error())
+		return nil, err
+	}
+	if err := m.Exec.Setup(s.iface, dns); err != nil {
+		if terr := m.execTeardown(); terr != nil { // cannot remove it: lock (rules keep vpte0 dropped), no re-arm
+			return nil, m.lockFail(s, errors.Join(err, terr))
+		}
+		if aerr := m.FW.Arm(base); aerr != nil { // cannot restore the plain rules: lock for real
+			return nil, m.lockFail(s, errors.Join(err, aerr))
+		}
+		m.emit("error", "exec: "+err.Error())
+		return nil, err
+	}
+	m.smu.Lock()
+	m.execOn, m.execDNS = true, slices.Clone(dns)
+	m.smu.Unlock()
+	return append([]string{}, dns...), nil
+}
+
 func (m *Manager) Down() error {
 	m.gen.Add(1)
 	m.smu.Lock()
@@ -683,6 +787,15 @@ func (m *Manager) Down() error {
 				return m.lockFail(s, err)
 			}
 		}
+	}
+	// Before the table disappears: the namespace must never get a route out. If it cannot be removed,
+	// stay locked (never disarm over a live namespace) and say so.
+	if err := m.execTeardown(); err != nil {
+		err = fmt.Errorf("exec namespace not removed, staying locked: %w", err)
+		if s == nil {
+			return m.fail(Locked, nil, err)
+		}
+		return m.lockFail(s, err)
 	}
 	if err := m.FW.Disarm(); err != nil {
 		if s == nil {

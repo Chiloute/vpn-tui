@@ -31,7 +31,9 @@ const TableName = "vpn_tui"
 // Rule is the single intermediate representation: every non-zero field is a
 // match (ANDed, rendered in this order), Drop selects the verdict.
 type Rule struct {
+	Iif      string         // iifname "<Iif>"
 	Oif      string         // oifname "<Oif>"
+	CtNew    bool           // ct state invalid,new (never replies of established flows)
 	IPv6Only bool           // meta nfproto ipv6
 	Daddr    []netip.Prefix // ip/ip6 daddr { set } (single family)
 	NotDaddr []netip.Prefix // ip/ip6 daddr != { set } (same family as Daddr)
@@ -43,8 +45,9 @@ type Rule struct {
 	Masq     bool // verdict masquerade (postrouting nat chain)
 }
 
-// Post is the optional nat postrouting chain (empty: not emitted).
-type Ruleset struct{ Output, Forward, Post []Rule }
+// Input and Post are optional chains (empty: not emitted). Input only carries the
+// exec namespace isolation; Post is the nat postrouting chain.
+type Ruleset struct{ Output, Forward, Input, Post []Rule }
 
 var ifaceRe = regexp.MustCompile(`^[A-Za-z0-9_.@:-]{1,15}$`)
 
@@ -130,6 +133,9 @@ func Build(s state.Spec, m Mode) (Ruleset, error) {
 		eps = rest
 	}
 	head := slices.Concat([]Rule{lo}, exempt, forb)
+	if s.ExecIface != "" && !ifaceRe.MatchString(s.ExecIface) {
+		return Ruleset{}, fmt.Errorf("nft: invalid exec interface %q", s.ExecIface)
+	}
 
 	if m != Armed {
 		out := slices.Concat(head, eps)
@@ -138,7 +144,12 @@ func Build(s state.Spec, m Mode) (Ruleset, error) {
 			out = append(out, accept(Rule{SkUID: &zero, Proto: "udp", Ports: []int{53}}),
 				accept(Rule{SkUID: &zero, Proto: "tcp", Ports: []int{53}}))
 		}
-		return Ruleset{Output: append(out, drop(Rule{})), Forward: slices.Concat(forb, []Rule{drop(Rule{})})}, nil
+		rs := Ruleset{Output: append(out, drop(Rule{})), Forward: slices.Concat(forb, []Rule{drop(Rule{})})}
+		if x := s.ExecIface; x != "" { // explicit: the exec namespace never goes anywhere nor reaches the host
+			rs.Forward = slices.Concat(forb, []Rule{drop(Rule{Iif: x}), drop(Rule{})})
+			rs.Input = []Rule{drop(Rule{Iif: x})}
+		}
+		return rs, nil
 	}
 
 	if !ifaceRe.MatchString(s.Iface) {
@@ -163,7 +174,15 @@ func Build(s state.Spec, m Mode) (Ruleset, error) {
 	tun := accept(Rule{Oif: s.Iface})
 
 	out := slices.Concat(head, []Rule{tun}, eps, common)
-	fwd := slices.Concat(forb, []Rule{tun}, common)
+	var xfwd, xin, xpost []Rule // exec namespace: out through the tunnel only, never to the host
+	if x := s.ExecIface; x != "" {
+		// IPv6 never goes out: the namespace has none, and a stray packet must not be routed either.
+		xfwd = []Rule{drop(Rule{Iif: x, IPv6Only: true}), accept(Rule{Iif: x, Oif: s.Iface}), drop(Rule{Iif: x})}
+		xin = []Rule{drop(Rule{Iif: x})}
+		xpost = []Rule{{Iif: x, Oif: s.Iface, Masq: true}}
+	}
+	// Forwarding may be on for the tunnel (exec replies): nothing may ever start a flow from it, exec or not.
+	fwd := slices.Concat(forb, []Rule{drop(Rule{Iif: s.Iface, CtNew: true})}, xfwd, []Rule{tun}, common)
 	if k.BlockIPv6 {
 		// IPv4 DNS already leaves outside the tunnel in this mode: dropping the
 		// IPv6 resolvers of resolv.conf only stalls resolvers (nmap rDNS hangs).
@@ -181,9 +200,9 @@ func Build(s state.Spec, m Mode) (Ruleset, error) {
 	if !k.AllowInternet {
 		out, fwd = append(out, drop(Rule{})), append(fwd, drop(Rule{}))
 	}
-	rs := Ruleset{Output: out, Forward: fwd}
+	rs := Ruleset{Output: out, Forward: fwd, Input: xin, Post: xpost}
 	if k.NAT {
-		rs.Post = []Rule{{Oif: s.Iface, Masq: true}}
+		rs.Post = append(rs.Post, Rule{Oif: s.Iface, Masq: true})
 	}
 	return rs, nil
 }
@@ -205,8 +224,14 @@ func setStr(ps []netip.Prefix) string {
 
 func (r Rule) String() string {
 	var f []string
+	if r.Iif != "" {
+		f = append(f, `iifname "`+r.Iif+`"`)
+	}
 	if r.Oif != "" {
 		f = append(f, `oifname "`+r.Oif+`"`)
+	}
+	if r.CtNew {
+		f = append(f, "ct state invalid,new")
 	}
 	if r.IPv6Only {
 		f = append(f, "meta nfproto ipv6")
@@ -249,11 +274,11 @@ func (r Ruleset) Render() string {
 	for _, c := range []struct {
 		name  string
 		rules []Rule
-	}{{"output", r.Output}, {"forward", r.Forward}, {"postrouting", r.Post}} {
+	}{{"output", r.Output}, {"forward", r.Forward}, {"input", r.Input}, {"postrouting", r.Post}} {
+		if len(c.rules) == 0 && c.name != "output" && c.name != "forward" {
+			continue
+		}
 		if c.name == "postrouting" {
-			if len(c.rules) == 0 {
-				continue
-			}
 			b.WriteString("\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n")
 		} else {
 			fmt.Fprintf(&b, "\tchain %s {\n\t\ttype filter hook %s priority filter - 10; policy accept;\n", c.name, c.name)

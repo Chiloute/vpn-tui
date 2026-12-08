@@ -9,6 +9,7 @@ table inet vpn_tui {
 	}
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
+		iifname "tun0" ct state invalid,new drop
 		oifname "tun0" accept
 		ip daddr { 10.10.0.0/16, 172.16.0.0/12 } ip daddr != { 10.10.5.0/24 } drop
 		ip6 daddr { fd00:10::/32 } ip6 daddr != { fd00:10:1::/48 } drop

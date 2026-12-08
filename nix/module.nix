@@ -60,6 +60,25 @@
     DevicePolicy = "closed";
     DeviceAllow = ["/dev/net/tun rw"];
   };
+
+  # `vpn-tui exec`: the daemon creates the named namespace vpntui-exec (see docs/security.md).
+  # Opt-in because it needs CAP_SYS_ADMIN. With it, any code execution in the daemon or in its
+  # OpenVPN child is root-equivalent on the host, and these options stop protecting anything:
+  # ProtectSystem, ProtectHome, PrivateTmp, ReadWritePaths, ProtectKernelTunables, ProtectControlGroups
+  # (CAP_SYS_ADMIN can remount or mount over them; the thread also works in PID 1's mount namespace).
+  #  - CAP_SYS_ADMIN: unshare(CLONE_NEWNET), bind mount, setns(mnt).
+  #  - CAP_SYS_CHROOT: required by setns(CLONE_NEWNS) next to CAP_SYS_ADMIN.
+  #  - The bind mount is made after joining PID 1's mount namespace: in the service's private
+  #    one (ProtectSystem) it would be invisible to `ip netns exec`. Hence no ReadWritePaths for
+  #    /run/netns and /etc/netns either: those writes happen in the host namespace.
+  #  - RestrictNamespaces: only net (new namespace) and mnt (setns) instead of nothing.
+  #  - Forwarding is switched on per interface over netlink; disable_ipv6 is the only sysctl written,
+  #    from the thread in PID 1's mount namespace. ProtectKernelTunables remains set but is void here.
+  execHardening = lib.optionalAttrs cfg.exec.enable {
+    CapabilityBoundingSet = "CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_ADMIN CAP_SYS_CHROOT";
+    RestrictNamespaces = "net mnt";
+    SystemCallFilter = ["@system-service" "unshare" "setns" "mount" "umount2"];
+  };
 in {
   options.services.vpn-tui = {
     enable = mkEnableOption "the vpn-tui VPN daemon with kill switch";
@@ -105,6 +124,7 @@ in {
       default = "168h";
       description = "Retention of the events journal (older entries are purged).";
     };
+    exec.enable = mkEnableOption "`vpn-tui exec` (network namespace whose only way out is the tunnel); gives the daemon CAP_SYS_ADMIN, see docs/security.md";
     notify.enable = mkEnableOption "the vpn-tui-notify user unit for desktop notifications";
   };
 
@@ -122,7 +142,8 @@ in {
 
     users.groups.vpn-tui = {};
     users.users = lib.genAttrs cfg.users (_: {extraGroups = ["vpn-tui"];});
-    environment.systemPackages = [pkg];
+    # exec runs `sudo ip netns exec ... setpriv`: sudo itself is the administrator's business.
+    environment.systemPackages = [pkg] ++ lib.optionals cfg.exec.enable [pkgs.iproute2 pkgs.util-linux];
 
     # The inet vpn_tui table coexists with the others (networking.firewall, nftables):
     # a drop in ANY base chain of the same hook is final.
@@ -162,7 +183,8 @@ in {
           # Keep openvpn alive across a daemon stop/restart: the tunnel is adopted at the next start.
           KillMode = "process";
         }
-        // hardening;
+        // hardening
+        // execHardening;
     };
 
     systemd.services.vpn-tuid-restore-lock = mkIf cfg.restoreLockOnBoot {

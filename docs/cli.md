@@ -18,6 +18,7 @@ vpn-tui logs [--since 24h|7d|30m|RFC3339_DATE] [--json]
 vpn-tui verify [--json]
 vpn-tui report [--since 24h|7d|RFC3339_DATE] [--profile ID] [--md|--csv|--json]
 vpn-tui panic-off [--yes]
+vpn-tui exec [--root] [--] <cmd> [args...]
 vpn-tui scope add|rm|set <id> <cidr...> [-f FILE|-]
 vpn-tui forbid add|rm|set <id> <cidr...> [-f FILE|-]
 vpn-tui hosts add <id> <name> <ip> | hosts rm <id> <name> | hosts list <id>
@@ -208,6 +209,31 @@ Without `--yes`, the command asks you to type `yes`. Any other answer cancels. O
 | 1 | No terminal and no `--yes`, or confirmation refused. |
 | 3 | Daemon unreachable or RPC error. The command then reminds you of `vpn-tuid --panic-off` (root) and `nft delete table inet vpn_tui`. |
 
+### `exec`
+
+```text
+vpn-tui exec [--root] [--] <cmd> [args...]
+```
+
+Runs `cmd` in a network namespace (`vpntui-exec`) whose only way out is the tunnel: no LAN, no internet, no access to the host itself (see [security.md](security.md#exec-namespace)). Typical use: an unmodified scanner that must not be able to leak.
+
+The client calls the daemon method `exec_prepare` (state must be `armed` with the kill switch on), then spawns, without a shell and with inherited stdin/stdout/stderr:
+
+```text
+sudo ip netns exec vpntui-exec setpriv --reuid=<uid> --regid=<gid> --init-groups --no-new-privs --bounding-set=-all -- <cmd> [args...]
+```
+
+The command runs as you (uid, gid and supplementary groups), not as root, with no new privileges and an empty capability bounding set. `--root` (only before the command or `--`) skips `setpriv` and keeps root, for tools that need raw sockets such as `nmap -sS`; the command then runs as root in the namespace. Everything after the command name belongs to the command: `vpn-tui exec nmap -sS host` needs no `--`.
+
+- The daemon never runs your command; `sudo` does, so `sudo` rights are required. `sudo` resets the environment (`LHOST`, `VPN_IFACE`... are not passed).
+- `sudo`, `ip` (iproute2) and `setpriv` (util-linux) must be in `PATH`; the command stops with a message naming the missing one. With `--root`, `setpriv` is not needed.
+- DNS: `/etc/netns/vpntui-exec/resolv.conf` lists the IPv4 resolvers the tunnel applied, else the profile's `dns.servers`. If there are none, the file is empty and names do not resolve (the client warns); use IP addresses or set `dns.servers`.
+- Only connections opened from inside work: the firewall drops every new flow coming from the tunnel, so a reverse shell or a listener reached from the VPN side does not (replies to your own connections do).
+- The client refuses a namespace name other than `vpntui-exec` from the daemon.
+- The namespace stays until `down`, `panic-off`, a lock (tunnel drop) or a profile switch removes it; run `exec` again afterwards. Several `exec` commands can run at the same time.
+- The exit code is the command's (`128 + n` if it dies from signal `n`). Errors of the client itself: 1 (missing tool, no command, isolation not enabled in the daemon), 3 (daemon unreachable, RPC error such as "needs an armed tunnel").
+- The daemon needs `services.vpn-tui.exec.enable = true` (NixOS); otherwise `exec_prepare` answers `not_implemented`.
+
 ### `scope` and `forbid`
 
 `scope` edits the allowed CIDRs of a profile, `forbid` its forbidden CIDRs (`scope.forbidden`). The command reads the current list from the daemon, applies the operation and sends the result with `profile_update`.
@@ -385,6 +411,7 @@ A fatal error is written to stderr (`slog`) and the daemon exits with 1.
 
 Emergency exit. The command opens no socket, does not contact the daemon and does not use its state manager. It runs every step even if one fails:
 
+0. removes the exec namespace `vpntui-exec` (veth `vpte0`, `/run/netns/vpntui-exec`, `/etc/netns/vpntui-exec`);
 1. deletes the nft table `inet vpn_tui`;
 2. if `state.json` holds a PID, stops that process only when its `comm` is `openvpn`;
 3. deletes the `fwmark 51820` routing rules;

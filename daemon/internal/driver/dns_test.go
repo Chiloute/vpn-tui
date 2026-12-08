@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/netip"
 	"reflect"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -88,6 +89,17 @@ type fakeStub struct{ closed int }
 
 func (f *fakeStub) Close() error { f.closed++; return nil }
 
+// sameDomains: the profile domains come first, then the names of hosts, which are map keys (random order).
+func sameDomains(got []string, first string, rest ...string) bool {
+	if len(got) == 0 || got[0] != first {
+		return false
+	}
+	g := slices.Clone(got[1:])
+	slices.Sort(g)
+	slices.Sort(rest)
+	return slices.Equal(g, rest)
+}
+
 func TestWithDNSHosts(t *testing.T) {
 	pushedWait = 50 * time.Millisecond
 	fs := &fakeStub{}
@@ -107,7 +119,7 @@ func TestWithDNSHosts(t *testing.T) {
 	f := &fakeDNS{name: "resolvectl"}
 	st, w := withDNS(ctx, f, p, nil, stop)
 	if len(w) != 1 || gotC == nil || !reflect.DeepEqual(f.servers, []netip.Addr{netip.MustParseAddr("127.0.0.153")}) ||
-		!reflect.DeepEqual(f.domains, []string{"corp.lan", "box.htb", "x"}) || gotH["box.htb"] != "10.10.11.42" {
+		!sameDomains(f.domains, "corp.lan", "box.htb", "x") || gotH["box.htb"] != "10.10.11.42" {
 		t.Fatalf("%+v %v", f, w)
 	}
 	if len(gotU) != 0 {

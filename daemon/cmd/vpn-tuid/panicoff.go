@@ -9,6 +9,7 @@ import (
 
 	"github.com/Chiloute/vpn-tui/daemon/internal/driver"
 	"github.com/Chiloute/vpn-tui/daemon/internal/events"
+	"github.com/Chiloute/vpn-tui/daemon/internal/isolate"
 	"github.com/Chiloute/vpn-tui/daemon/internal/kernel"
 	"github.com/Chiloute/vpn-tui/daemon/internal/nft"
 	"github.com/Chiloute/vpn-tui/daemon/internal/ovpn"
@@ -30,6 +31,11 @@ func panicOffCmd(o opts, out io.Writer) error {
 	}
 	statePath := filepath.Join(o.runDir, "state.json")
 
+	// first: nothing may keep a route out. The veth goes before anything that needs the mount namespace,
+	// so a failure below is loud (FAILED, exit 1) but the namespace is already cut.
+	iso := isolate.New()
+	step("exec namespace "+isolate.Name+" removed", iso.Teardown())
+	step("forwarding off on "+driver.Iface, iso.DisableForwarding(driver.Iface))
 	step("nft table vpn_tui deleted", nft.DeleteTable())
 
 	switch pers, err := state.Load(statePath); {

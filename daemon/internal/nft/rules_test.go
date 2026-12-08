@@ -64,6 +64,14 @@ func goldenCases() map[string]struct {
 	// endpoint 10.10.9.9 lies inside forbidden: stays reachable (accepted first)
 	exEP := state.Endpoint{IP: netip.MustParseAddr("10.10.9.9"), Port: 1194, Proto: "udp"}
 	out["locked_forbidden"] = forb(Locked, false, ep4, exEP)
+	exec := func(m Mode, nat bool) c {
+		x := spec(true, false, false, v4, nil, ep4)
+		x.Profile.Scope.Forbidden = []string{"10.10.9.0/24"}
+		x.Profile.Killswitch.NAT = nat
+		x.ExecIface = "vpte0"
+		return c{x, m}
+	}
+	out["armed_exec"], out["armed_exec_nat"], out["locked_exec"] = exec(Armed, false), exec(Armed, true), exec(Locked, false)
 	out["locked_resolve"] = c{spec(true, true, true, v4, nil, ep4), LockedResolve}
 	for i := range 8 {
 		a, v, d := i&1 != 0, i&2 != 0, i&4 != 0
@@ -109,9 +117,10 @@ func TestBuildErrors(t *testing.T) {
 			s.Profile.Scope.Forbidden = []string{"nope"}
 			return s
 		}(),
-		"bad endpoint": spec(true, true, true, v4, nil, state.Endpoint{Port: 1, Proto: "udp"}),
-		"bad port":     spec(true, true, true, v4, nil, state.Endpoint{IP: ep4.IP, Port: 0, Proto: "udp"}),
-		"bad proto":    spec(true, true, true, v4, nil, state.Endpoint{IP: ep4.IP, Port: 1, Proto: "icmp"}),
+		"bad exec iface": func() state.Spec { s := spec(true, true, true, v4, nil); s.ExecIface = `a" drop`; return s }(),
+		"bad endpoint":   spec(true, true, true, v4, nil, state.Endpoint{Port: 1, Proto: "udp"}),
+		"bad port":       spec(true, true, true, v4, nil, state.Endpoint{IP: ep4.IP, Port: 0, Proto: "udp"}),
+		"bad proto":      spec(true, true, true, v4, nil, state.Endpoint{IP: ep4.IP, Port: 1, Proto: "icmp"}),
 	}
 	for n, s := range bad {
 		if _, err := Build(s, Armed); err == nil {

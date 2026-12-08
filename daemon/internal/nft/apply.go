@@ -46,12 +46,12 @@ func (f *Firewall) apply(s state.Spec, m Mode) error {
 		name  string
 		hook  *nftables.ChainHook
 		rules []Rule
-	}{{"output", nftables.ChainHookOutput, rs.Output}, {"forward", nftables.ChainHookForward, rs.Forward}, {"postrouting", nftables.ChainHookPostrouting, rs.Post}} {
+	}{{"output", nftables.ChainHookOutput, rs.Output}, {"forward", nftables.ChainHookForward, rs.Forward}, {"input", nftables.ChainHookInput, rs.Input}, {"postrouting", nftables.ChainHookPostrouting, rs.Post}} {
 		typ, prio := nftables.ChainTypeFilter, nftables.ChainPriorityRef(-10)
+		if len(ch.rules) == 0 && ch.name != "output" && ch.name != "forward" {
+			continue
+		}
 		if ch.name == "postrouting" {
-			if len(ch.rules) == 0 {
-				continue
-			}
 			typ, prio = nftables.ChainTypeNAT, nftables.ChainPriorityNATSource
 		}
 		chain := c.AddChain(&nftables.Chain{
@@ -170,8 +170,17 @@ func daddr(v6 bool) *expr.Payload {
 // exprs translates the IR into netlink expressions (same match order as String).
 func (r Rule) exprs(c *nftables.Conn, t *nftables.Table) ([]expr.Any, error) {
 	var e []expr.Any
+	if r.Iif != "" {
+		e = append(e, &expr.Meta{Key: expr.MetaKeyIIFNAME, Register: 1}, cmpEq(ifname(r.Iif)))
+	}
 	if r.Oif != "" {
 		e = append(e, &expr.Meta{Key: expr.MetaKeyOIFNAME, Register: 1}, cmpEq(ifname(r.Oif)))
+	}
+	if r.CtNew { // CT_STATE_BIT: invalid=1, new=8
+		z := []byte{0, 0, 0, 0}
+		e = append(e, &expr.Ct{Register: 1, Key: expr.CtKeySTATE},
+			&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: 4, Mask: binary.NativeEndian.AppendUint32(nil, 1|8), Xor: z},
+			&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: z})
 	}
 	if r.IPv6Only {
 		e = append(e, nfproto(true)...)

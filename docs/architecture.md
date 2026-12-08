@@ -150,7 +150,7 @@ Details that the diagram does not show:
 
 ## nft rules by state
 
-The daemon only manages the table `inet vpn_tui`. It has two base chains, `output` and `forward`, both with `type filter`, priority `filter - 10` (that is -10) and `policy accept`. Each transition is one netlink batch that deletes and recreates the table, so the replacement is atomic. The rules below come from the golden files in `daemon/internal/nft/testdata/`.
+The daemon only manages the table `inet vpn_tui`. It has two base chains, `output` and `forward` (plus `input` and a nat `postrouting` chain in the cases below), both with `type filter`, priority `filter - 10` (that is -10) and `policy accept`. Each transition is one netlink batch that deletes and recreates the table, so the replacement is atomic. The rules below come from the golden files in `daemon/internal/nft/testdata/`.
 
 | State | Table | `output` chain | `forward` chain |
 | --- | --- | --- | --- |
@@ -192,6 +192,23 @@ Armed ruleset. Rules are evaluated in this order; conditional rules appear only 
 | 9 | `drop` | output, forward | `allow_internet = false` |
 
 Rule 6 lets the system resolvers listed in `resolv.conf` (often IPv6 addresses of the home router) answer. In that mode IPv4 DNS already leaves outside the tunnel; without it, resolvers that wait for every server stall (for example the reverse DNS of `nmap`).
+
+### Exec namespace
+
+When `vpn-tui exec` is in use (`exec_prepare`), the daemon re-arms the table with `Spec.ExecIface = "vpte0"`. The rules below appear, nothing else changes except the `ct state` rule, which every armed ruleset now carries (goldens `armed_exec.nft`, `armed_exec_nat.nft`, `locked_exec.nft`):
+
+| Chain | Rule | Why |
+| --- | --- | --- |
+| forward, after the ct rule | `iifname "vpte0" oifname "<iface>" accept` | the namespace reaches the tunnel (and the scope rules do not matter: it never reaches anything else) |
+| forward | `iifname "vpte0" drop` | no other way out: neither LAN nor internet, whatever `allow_internet` says |
+| forward | `iifname "vpte0" meta nfproto ipv6 drop` | before the accept: no IPv6 out, a second layer next to `disable_ipv6` |
+| forward, right after the forbidden drops, **in every armed ruleset** (exec or not; all armed goldens changed) | `iifname "<iface>" ct state invalid,new drop` | forwarding may be on for the tunnel (exec replies, or a forwarding left over); nothing may start a flow from it |
+| input | `iifname "vpte0" drop` | the namespace cannot talk to the host (daemon socket, services, local addresses) |
+| postrouting (nat) | `iifname "vpte0" oifname "<iface>" masquerade` | the tunnel only knows the host's address (in front of the `killswitch.nat` rule, if any) |
+
+`locked`: `iifname "vpte0" drop` in `forward` and in `input`. The daemon removes the namespace on every transition out of `armed` anyway (`set`), on `down` and `panic_off` before the table is removed, and at startup (`Reconcile`, an orphan from a previous daemon). The chains `input` and `postrouting` exist only when they have rules.
+
+Side effect of the unconditional `ct state invalid,new` drop on the tunnel: a VPN peer can no longer open connections to machines routed behind the host (VMs, containers, `killswitch.nat` setups); replies to flows opened from the host or from behind it are unaffected.
 
 ### DNS with `hosts`
 
@@ -248,7 +265,7 @@ Before accepting any connection, the daemon compares the persisted state (`/run/
 
 Rules that apply to the whole table:
 
-- `Reconcile` never calls `Disarm`.
+- `Reconcile` never calls `Disarm`. It first removes an orphan exec namespace (`vpte0`, `/run/netns/vpntui-exec`) left by a previous daemon.
 - A `resumed` session has no secrets: if the tunnel drops later, there is no reconnection (see [state machine](#state-machine)).
 - The `kernel` probes fail closed: an error counts as "table present", "interface present", "PID alive".
 - `state.json` lives in `/run` (tmpfs) and disappears at reboot. The marker `/var/lib/vpn-tui/armed.json` survives. `vpn-tuid --restore-lock`, run at boot, reads the marker and applies the lock, so that the host is locked before the daemon starts. The daemon then finds a `locked` state and keeps the lock.

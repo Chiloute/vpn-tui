@@ -1,6 +1,7 @@
 import { parseArgs } from "node:util";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
+import { constants as osConstants } from "node:os";
 import { call, RpcError, subscribe, TransportError, type SubscribeOpts, type RpcEvent } from "../rpc/client";
 import { detectType, extractSecrets, slugify } from "../import";
 import { deleteSecrets, loadSecrets, storeSecrets } from "../keyring";
@@ -20,6 +21,7 @@ const USAGE = `Usage: vpn-tui status [--json | --format TEMPLATE | --waybar] [--
         vpn-tui verify [--json]
         vpn-tui report [--since 24h|7d|RFC3339] [--profile ID] [--md|--csv|--json]
         vpn-tui panic-off [--yes]
+        vpn-tui exec [--root] [--] <cmd> [args...]   (run a command in a namespace whose only way out is the tunnel)
         vpn-tui scope add|rm|set <id> <cidr...> [-f FILE|-]
         vpn-tui forbid add|rm|set <id> <cidr...> [-f FILE|-]
         vpn-tui hosts add <id> <name> <ip> | hosts rm <id> <name> | hosts list <id>
@@ -84,6 +86,9 @@ export type IO = {
   stdin?: () => Promise<string>;
   subscribe?: (onEvent: (e: RpcEvent) => void, opts: SubscribeOpts) => { close(): void }; // status --watch
   signal?: AbortSignal; // status --watch: abort = clean exit
+  spawn?: (argv: string[]) => Promise<number>; // exec: runs argv with inherited stdio, resolves to the exit code
+  which?: (bin: string) => string | null; // exec: PATH lookup
+  ids?: { uid: number; gid: number }; // exec: the user the command runs as
 };
 
 const UNIT_MS = { m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
@@ -281,6 +286,58 @@ async function panicOffCmd(yes: boolean, io: IO, socket?: string): Promise<numbe
     const code = rpcFailure(e, io);
     io.err("last resort (root): vpn-tuid --panic-off, or nft delete table inet vpn_tui");
     return code;
+  }
+}
+
+const EXEC_BINS = ["sudo", "ip", "setpriv"] as const;
+
+async function defaultSpawn(argv: string[]): Promise<number> {
+  const p = Bun.spawn(argv, { stdio: ["inherit", "inherit", "inherit"] });
+  const code = await p.exited;
+  const sig = p.signalCode;
+  return sig ? 128 + (typeof sig === "number" ? sig : osConstants.signals[sig]) : code;
+}
+
+/** `exec [--root] [--] cmd args...`: argv is not parsed further, the command owns its own options. */
+async function execCmd(args: string[], io: IO, socket?: string): Promise<number> {
+  let root = false;
+  while (args[0] === "--root") {
+    root = true;
+    args = args.slice(1);
+  }
+  if (args[0] === "--") args = args.slice(1);
+  if (args.length === 0) {
+    io.err(`exec: a command is required\n${USAGE}`);
+    return 1;
+  }
+  const which = io.which ?? ((b: string) => Bun.which(b));
+  const missing = EXEC_BINS.filter((b) => !which(b) && !(root && b === "setpriv"));
+  if (missing.length) {
+    io.err(`exec: ${missing.join(", ")} not found in PATH (needs sudo, ip from iproute2 and setpriv from util-linux)`);
+    return 1;
+  }
+  let r: { netns: string; dns: string[] };
+  try {
+    r = (await call("exec_prepare", undefined, { socket })) as unknown as { netns: string; dns: string[] };
+  } catch (e) {
+    if (e instanceof RpcError && e.code === -32003) {
+      io.err("exec: isolation is not enabled in the daemon (NixOS: services.vpn-tui.exec.enable = true)");
+      return 1;
+    }
+    return rpcFailure(e, io);
+  }
+  if (r.netns !== "vpntui-exec") {
+    io.err(`exec: unexpected namespace ${JSON.stringify(r.netns)} from the daemon, refusing to enter it`);
+    return 1;
+  }
+  if (r.dns.length === 0) io.err("warning: the tunnel gave no DNS server: names will not resolve inside the namespace");
+  const { uid, gid } = io.ids ?? { uid: process.getuid!(), gid: process.getgid!() };
+  const argv = ["sudo", "ip", "netns", "exec", r.netns, ...(root ? [] : ["setpriv", `--reuid=${uid}`, `--regid=${gid}`, "--init-groups", "--no-new-privs", "--bounding-set=-all", "--"]), ...args];
+  try {
+    return await (io.spawn ?? defaultSpawn)(argv);
+  } catch (e) {
+    io.err(`exec: ${(e as Error).message}`);
+    return 1;
   }
 }
 
@@ -610,6 +667,7 @@ async function rmCmd(rest: string[], yes: boolean, io: IO, socket?: string): Pro
 }
 
 export async function main(argv: string[], io: IO, socket?: string): Promise<number> {
+  if (argv[0] === "exec") return execCmd(argv.slice(1), io, socket);
   let parsed;
   try {
     parsed = parseArgs({

@@ -36,6 +36,7 @@ The list of methods is fixed by the schema (`$defs/method`). Any other method is
 | `scope_learn_accept` | Adds learned CIDRs to the scope. |
 | `events_subscribe` | Streams events on the connection. |
 | `logs` | Reads the journal (1000 events at most). |
+| `exec_prepare` | Creates the `vpntui-exec` namespace and lets it out through the tunnel only (armed with kill switch only). No parameter. |
 
 ### Caller check
 
@@ -140,6 +141,32 @@ When a profile has `hosts`, the daemon runs a small DNS server (`dnsstub`) while
 - It refuses to start on a non-loopback address.
 - The requested names are never logged (debug logs only the query type).
 
+## Exec namespace
+
+`vpn-tui exec -- <cmd>` runs a tool in the network namespace `vpntui-exec`, joined to the host by the veth pair `vpte0` (host, 10.231.0.1/30) / `vpte1` (namespace, 10.231.0.2/30). The firewall rules are in [architecture.md](architecture.md#exec-namespace).
+
+What the daemon does, and does not do:
+
+- It never executes a user command. It only builds the namespace (a bind mount in `/run/netns` like `ip netns add`, done with `unshare`/`mount` and netlink, no external binary), the veth, the addresses, the default route and `/etc/netns/vpntui-exec/resolv.conf`. The client then runs `sudo ip netns exec ...`: the root that runs the command is `sudo`, under the user's own `sudo` policy.
+- `exec_prepare` is refused unless the state is `armed` with the kill switch on, and answers `not_implemented` when the daemon lacks `CAP_SYS_ADMIN` (probed in `CapEff`). The firewall rules are applied **before** the namespace is created; a failed creation is rolled back (namespace removed, plain rules restored). A second call while prepared does nothing.
+- The daemon removes the namespace, the veth, the resolv.conf and restores the tunnel forwarding flag on `down`, `panic_off`, any lock (tunnel drop), a profile switch, `vpn-tuid --panic-off` and at startup (orphan). The veth is deleted and forwarding switched off first, over netlink, before anything that needs the mount namespace. If the removal still fails, `down` and `panic_off` keep the lock (no `Disarm`) and return the error; `vpn-tuid --panic-off` prints `FAILED`, still deletes the veth and the table, and exits 1.
+
+What the isolation guarantees: the namespace's traffic can only leave through the tunnel interface (NAT'ed to the tunnel address), after the `scope.forbidden` drops; it cannot reach the LAN, the internet outside the tunnel, or the host (`input` drop; no host socket, not even the daemon's, is reachable by IP). A lock or a tunnel drop cuts it at once (`forward` drop, then removal). Packets the tunnel receives cannot open a flow towards the namespace or any other forwarded destination: every armed ruleset, exec or not, starts its forward chain (after `scope.forbidden`) with `iifname "<tunnel>" ct state invalid,new drop`, since forwarding may be on for the tunnel. Consequence: a reverse shell or any inbound connection from the VPN into a tool run by `exec` does not work (nor does a listener reached from the VPN); only connections the tool opens do.
+
+What it does not guarantee:
+
+- The command can still talk to anything the tunnel reaches, scope included; `scope.cidrs` is not enforced for it (nothing else is reachable anyway). `scope.forbidden` is.
+- The default is not root: `setpriv` drops to the caller's uid, gid and groups. `--root` keeps real root (same uid 0, all capabilities): such a process can leave the namespace (`nsenter -t 1 -n`) or edit the firewall, so the isolation is then a convenience, not a barrier. Use `--root` only for tools you trust (`nmap -sS`).
+- Filesystem, processes, unix sockets (abstract sockets belong to the network namespace, filesystem ones do not) and the environment are the host's.
+- IPv6 is disabled on both ends (`disable_ipv6`, no link-local address) and dropped in `forward` as a second layer. Resolvers are IPv4 only; an empty resolv.conf is written when the tunnel has none.
+- Local host processes can reach listeners on 10.231.0.2 (the host's `output` chain does not drop towards `vpte0`; only the namespace-to-host direction is dropped), so a service started by an exec'd tool is reachable by every local user. The /30 10.231.0.0/30 is a connected route on the host: a tunnel destination inside it would be shadowed.
+- Non-root commands run under `setpriv --no-new-privs --bounding-set=-all` (no setuid escalation, no capabilities). The flag order of `setpriv` is checked only in the VM test.
+- `exec` adds no privilege: whoever may run `sudo ip netns exec` could already enter any namespace. The namespace is world-readable by name; any process of any user that is root can join it.
+
+Forwarding. IPv4 forwarding is decided by the interface a packet arrives on. The daemon therefore sets `conf.vpte0.forwarding` and `conf.<tunnel>.forwarding` (replies) through netlink (`IFLA_INET_CONF`) and leaves `net.ipv4.ip_forward` and every other interface alone. Setup records the tunnel's forwarding flag and teardown restores that value (a routed setup that already forwarded keeps doing so); a daemon restart forgets it, which is why the ct rule above is unconditional. `vpn-tuid --panic-off` forces it to 0. `/proc/sys` is only written for `disable_ipv6`, from the thread that joined the host mount namespace (see below): a thread of the daemon outside it sees `/proc/sys` read-only.
+
+Sandbox. The namespace must be visible to the user's `ip netns exec`, whereas the service runs in a private mount namespace (`ProtectSystem=strict`): a mount made there would be invisible. The daemon therefore joins the mount namespace of PID 1 on a throw-away thread for the few calls that touch `/run/netns` and `/etc/netns` (so no `ReadWritePaths` is added). This needs `CAP_SYS_ADMIN` (also for `unshare(CLONE_NEWNET)` and the bind mount) and `CAP_SYS_CHROOT`. **`exec.enable` makes any code execution inside the daemon, or inside its OpenVPN child (same sandbox), equivalent to root on the host.** `CAP_SYS_ADMIN` plus the ability to join PID 1's mount namespace voids the protections of the table above: `ProtectSystem` and `ProtectHome` (the thread works in the host's mount namespace, outside the sandbox's view), `PrivateTmp`, the `ReadWritePaths` restriction, `ProtectKernelTunables` and `ProtectControlGroups` (a process with `CAP_SYS_ADMIN` can remount `/proc/sys` and `/sys` writable, or mount over them). The remaining options are cosmetic against such a process. This is why the feature is **off by default** (`services.vpn-tui.exec.enable = false`); enable it only if you accept that the daemon's attack surface (profile parsing, OpenVPN) is a root surface. When enabled the module changes, for `vpn-tuid.service` only: `CapabilityBoundingSet` (+ `CAP_SYS_ADMIN CAP_SYS_CHROOT`), `RestrictNamespaces = "net mnt"` (new network namespace, `setns` to the mount one; no other kind), and `SystemCallFilter` (+ `unshare setns mount umount2`). The restore-lock oneshot keeps the strict values. Whether the daemon may open `/proc/1/ns/mnt` on your system (LSM, `hidepid`) is to be verified in the VM test.
+
 ## Secrets
 
 1. **At import**, the client extracts the secrets before anything is sent: the `<auth-user-pass>` block of OpenVPN, its private `<key>`, `<tls-auth>`, `<tls-crypt>` and `<tls-crypt-v2>` blocks (each replaced in the file by `<key>\n@keyring\n</key>`, same tag; the public `<ca>` and `<cert>` stay), `PrivateKey` and `PresharedKey` of WireGuard. The daemon never receives them at import, and rejects a file that still contains `<auth-user-pass>`. Plaintext private blocks are still accepted, so profiles imported before this change keep working: re-import them to move their key to the keyring.
@@ -177,8 +204,8 @@ The module reports a `systemd-analyze security` score of 2.9 for the daemon serv
 Consequences:
 
 - Without `CAP_SETUID` and `CAP_SETGID`, OpenVPN cannot switch to `nobody`. The module therefore passes `--ovpn-user "" --ovpn-group ""`: OpenVPN runs as root, inside this sandbox. Run by hand, `vpn-tuid` drops OpenVPN to `nobody:nogroup` by default.
-- The daemon only writes under the three `ReadWritePaths`.
-- The module comment states that neither the daemon nor OpenVPN writes a sysctl (netlink only), which is why `ProtectKernelTunables` is on.
+- Without `exec.enable`, the daemon only writes under the three `ReadWritePaths`. With it, that no longer holds (see [Exec namespace](#exec-namespace)).
+- Without `exec.enable`, neither the daemon nor OpenVPN writes a sysctl (netlink only), which is why `ProtectKernelTunables` is on. With it, the option stays set but no longer protects (see [Exec namespace](#exec-namespace)).
 
 The `vpn-tui-notify` user unit generated by the module has no sandboxing options. It does not touch the firewall and does not connect to anything but the daemon socket.
 
@@ -196,7 +223,7 @@ When the daemon cannot tell what the situation is, it locks instead of disarming
 - An unreadable `state.json` counts as "active". An unreadable marker locks everything, with no endpoint allowed.
 - Stopping or restarting the daemon never removes the firewall.
 
-Only `down`, `panic_off` and `vpn-tuid --panic-off` remove the table.
+Only `down`, `panic_off` and `vpn-tuid --panic-off` remove the table. The exec namespace never survives a lock.
 
 ## Known limits
 

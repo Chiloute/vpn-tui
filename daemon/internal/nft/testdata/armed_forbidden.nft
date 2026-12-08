@@ -12,6 +12,7 @@ table inet vpn_tui {
 		type filter hook forward priority filter - 10; policy accept;
 		ip daddr { 10.10.9.0/24 } drop
 		ip6 daddr { fd00:bad::/32 } drop
+		iifname "tun0" ct state invalid,new drop
 		oifname "tun0" accept
 		ip daddr { 10.10.0.0/16 } drop
 	}

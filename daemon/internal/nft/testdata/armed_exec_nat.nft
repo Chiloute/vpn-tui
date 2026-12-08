@@ -1,0 +1,29 @@
+table inet vpn_tui {
+	chain output {
+		type filter hook output priority filter - 10; policy accept;
+		oifname "lo" accept
+		ip daddr { 10.10.9.0/24 } drop
+		oifname "tun0" accept
+		ip daddr 203.0.113.7 udp dport 51820 accept
+		ip daddr { 10.10.0.0/16 } drop
+	}
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		ip daddr { 10.10.9.0/24 } drop
+		iifname "tun0" ct state invalid,new drop
+		iifname "vpte0" meta nfproto ipv6 drop
+		iifname "vpte0" oifname "tun0" accept
+		iifname "vpte0" drop
+		oifname "tun0" accept
+		ip daddr { 10.10.0.0/16 } drop
+	}
+	chain input {
+		type filter hook input priority filter - 10; policy accept;
+		iifname "vpte0" drop
+	}
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		iifname "vpte0" oifname "tun0" masquerade
+		oifname "tun0" masquerade
+	}
+}

@@ -347,3 +347,43 @@ func TestUpStaticChallengeNeedsOTP(t *testing.T) {
 		t.Errorf("%v", m)
 	}
 }
+
+type fakeExec struct{}
+
+func (fakeExec) Setup(string, []string) error   { return nil }
+func (fakeExec) Teardown() error                { return nil }
+func (fakeExec) DisableForwarding(string) error { return nil }
+func (fakeExec) Available() bool                { return true }
+
+func TestExecPrepare(t *testing.T) {
+	root, run := t.TempDir(), t.TempDir()
+	st := &profile.Store{Root: root}
+	st.Init()
+	if _, err := st.Import("wireguard", "wg", "wg1", rd(t, "../wg/testdata/client.conf")); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &state.Manager{Drivers: map[string]state.Driver{"wireguard": &fakeDriver{}}, FW: state.NoopFirewall{},
+		Bus: events.NewBus(filepath.Join(run, "events.jsonl")), StatePath: filepath.Join(run, "state.json")}
+	s, _ := New()
+	s.Member, s.IdleTimeout, s.ReadTimeout, s.Store, s.Mgr = allow, time.Minute, 5*time.Second, st, mgr
+	path := serve(t, s)
+
+	if m := req(t, path, "exec_prepare", map[string]any{}); code(m) != CodeNotImplemen {
+		t.Errorf("no exec host: %v", m)
+	}
+	mgr.Exec = fakeExec{}
+	if m := req(t, path, "exec_prepare", map[string]any{}); code(m) != -32603 || !strings.Contains(m["error"].(map[string]any)["message"].(string), "armed") {
+		t.Errorf("disarmed: %v", m)
+	}
+	if m := req(t, path, "up", map[string]any{"id": "wg1", "secrets": map[string]any{"private_key": key("X")}}); code(m) != 0 {
+		t.Fatalf("up: %v", m)
+	}
+	m := req(t, path, "exec_prepare", map[string]any{})
+	validate(t, m, "result_exec_prepare")
+	if r := m["result"].(map[string]any); r["netns"] != "vpntui-exec" {
+		t.Errorf("%v", m)
+	}
+	if m := req(t, path, "exec_prepare", map[string]any{"x": 1}); code(m) != CodeInvalidPar {
+		t.Errorf("params: %v", m)
+	}
+}

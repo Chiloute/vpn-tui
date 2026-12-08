@@ -271,6 +271,17 @@ force:
 			}
 		}
 	}
+	// while the table still drops the namespace's traffic; if it cannot go, stay locked: panic-off must
+	// not open a route out (the root `vpn-tuid --panic-off` removes the veth by itself).
+	if terr := m.execTeardown(); terr != nil {
+		terr = fmt.Errorf("exec namespace not removed, staying locked: %w", terr)
+		if s == nil {
+			s = newSession(lockStub(""), nil)
+		}
+		m.lockdown(Spec{Profile: s.p, Iface: s.iface, Endpoints: s.eps}, s)
+		m.emit("error", terr.Error())
+		return terr
+	}
 	derr := m.FW.Disarm()
 	if derr != nil {
 		m.emit("error", "panic-off disarm: "+derr.Error())
@@ -298,6 +309,9 @@ func (m *Manager) readMarker() (*markerFile, error) {
 
 // lockdown locks with spec and records the locked state (never disarms). sess may be nil.
 func (m *Manager) lockdown(spec Spec, sess *session) error {
+	if m.execStuck.Load() {
+		spec.ExecIface = ExecIface
+	}
 	err := m.FW.Lock(spec)
 	m.set(Locked, sess)
 	if err != nil {
@@ -348,6 +362,11 @@ func (m *Manager) RestoreLock() error {
 func (m *Manager) Reconcile(ctx context.Context, k Kernel, get func(id string) (*profile.Profile, error)) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Orphan namespace of a previous daemon: the rules letting it out are not restored. A tunnel we adopt
+	// may also have been left forwarding.
+	if err := m.execTeardown(); err != nil {
+		m.emit("error", "exec teardown at startup: "+err.Error())
+	}
 	pers, perr := Load(m.StatePath)
 	active := perr != nil && !errors.Is(perr, os.ErrNotExist) // unreadable: assume the worst
 	if perr == nil {
