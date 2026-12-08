@@ -126,7 +126,7 @@ AllowedIPs = 10.0.0.0/24
 const prof = (o = {}) => ({
   id: "thm", name: "thm", type: "openvpn", tags: ["ctf"], color: "base0D",
   scope: { cidrs: ["10.0.0.0/8"], exclude: [], learned: [] },
-  killswitch: { enabled: true, allow_internet: false, block_ipv6: true }, dns: { servers: [], force: false }, has_secrets: true, ...o,
+  killswitch: { enabled: true, allow_internet: false, block_ipv6: true }, dns: { servers: [], force: false }, engagement: { not_before: "", not_after: "", record_egress: false }, hosts: {}, has_secrets: true, ...o,
 });
 
 let tool: string, kdir: string, oldTool: string | undefined;

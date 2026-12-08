@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
@@ -36,6 +37,8 @@ var (
 	idRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 	tagRe   = regexp.MustCompile(`^[a-z0-9-]{1,16}$`)
 	colorRe = regexp.MustCompile(`^base0[0-9A-F]$`)
+	// strict lowercase DNS name: dot-separated labels of 1..63 chars, total <= 253
+	domainRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
 )
 
 // InvalidError is a validation failure (message in French, safe to show).
@@ -49,17 +52,29 @@ type Scope struct {
 	CIDRs   []string `toml:"cidrs" json:"cidrs"`
 	Exclude []string `toml:"exclude" json:"exclude"`
 	Learned []string `toml:"learned" json:"learned"`
+	// Forbidden: never reachable, even inside cidrs.
+	Forbidden []string `toml:"forbidden" json:"forbidden"`
 }
 
 type Killswitch struct {
 	Enabled       bool `toml:"enabled" json:"enabled"`
 	AllowInternet bool `toml:"allow_internet" json:"allow_internet"`
 	BlockIPv6     bool `toml:"block_ipv6" json:"block_ipv6"`
+	RequireScope  bool `toml:"require_scope" json:"require_scope"`
+	NAT           bool `toml:"nat" json:"nat"`
+}
+
+// Engagement bounds the authorized window (RFC 3339, "" = unset).
+type Engagement struct {
+	NotBefore    string `toml:"not_before" json:"not_before"`
+	NotAfter     string `toml:"not_after" json:"not_after"`
+	RecordEgress bool   `toml:"record_egress" json:"record_egress"`
 }
 
 type DNS struct {
 	Servers []string `toml:"servers" json:"servers"`
 	Force   bool     `toml:"force" json:"force"`
+	Domains []string `toml:"domains" json:"domains"`
 }
 
 type Secrets struct {
@@ -67,16 +82,18 @@ type Secrets struct {
 }
 
 type Profile struct {
-	ID         string     `toml:"id"`
-	Name       string     `toml:"name"`
-	Type       string     `toml:"type"`
-	Config     string     `toml:"config"`
-	Tags       []string   `toml:"tags"`
-	Color      string     `toml:"color"`
-	Scope      Scope      `toml:"scope"`
-	Killswitch Killswitch `toml:"killswitch"`
-	DNS        DNS        `toml:"dns"`
-	Secrets    Secrets    `toml:"secrets"`
+	ID         string            `toml:"id"`
+	Name       string            `toml:"name"`
+	Type       string            `toml:"type"`
+	Config     string            `toml:"config"`
+	Tags       []string          `toml:"tags"`
+	Color      string            `toml:"color"`
+	Scope      Scope             `toml:"scope"`
+	Killswitch Killswitch        `toml:"killswitch"`
+	DNS        DNS               `toml:"dns"`
+	Secrets    Secrets           `toml:"secrets"`
+	Engagement Engagement        `toml:"engagement"`
+	Hosts      map[string]string `toml:"hosts"`
 }
 
 // Update holds the editable fields; nil means unchanged.
@@ -87,6 +104,8 @@ type Update struct {
 	Scope      *Scope
 	Killswitch *Killswitch
 	DNS        *DNS
+	Engagement *Engagement
+	Hosts      *map[string]string
 }
 
 type Store struct {
@@ -139,6 +158,8 @@ func checkCIDRs(what string, l []string) error {
 	return nil
 }
 
+func validName(d string) bool { return len(d) <= 253 && domainRe.MatchString(d) }
+
 func (p *Profile) validate() error {
 	if !ValidID(p.ID) {
 		return invalid("invalid id (expected ^[a-z0-9][a-z0-9-]{0,31}$)")
@@ -157,7 +178,7 @@ func (p *Profile) validate() error {
 	if !colorRe.MatchString(p.Color) {
 		return invalid("invalid color %q (base00..base0F)", p.Color)
 	}
-	for what, l := range map[string][]string{"scope.cidrs": p.Scope.CIDRs, "scope.exclude": p.Scope.Exclude, "scope.learned": p.Scope.Learned} {
+	for what, l := range map[string][]string{"scope.cidrs": p.Scope.CIDRs, "scope.exclude": p.Scope.Exclude, "scope.learned": p.Scope.Learned, "scope.forbidden": p.Scope.Forbidden} {
 		if err := checkCIDRs(what, l); err != nil {
 			return err
 		}
@@ -168,6 +189,41 @@ func (p *Profile) validate() error {
 	for _, d := range p.DNS.Servers {
 		if a, err := netip.ParseAddr(d); err != nil || a.Zone() != "" {
 			return invalid("invalid DNS server %q", d)
+		}
+	}
+	if p.DNS.Force && len(p.DNS.Servers) == 0 {
+		return invalid("dns.force requires at least one DNS server")
+	}
+	if len(p.DNS.Domains) > 8 {
+		return invalid("too many DNS domains (max 8)")
+	}
+	for _, d := range p.DNS.Domains {
+		if !validName(d) {
+			return invalid("invalid DNS domain %q", d)
+		}
+	}
+	var t [2]time.Time
+	for i, v := range []string{p.Engagement.NotBefore, p.Engagement.NotAfter} {
+		if v == "" {
+			continue
+		}
+		var err error
+		if t[i], err = time.Parse(time.RFC3339, v); err != nil {
+			return invalid("engagement: invalid RFC 3339 date %q", v)
+		}
+	}
+	if !t[0].IsZero() && !t[1].IsZero() && !t[0].Before(t[1]) {
+		return invalid("engagement: not_before must be before not_after")
+	}
+	if len(p.Hosts) > 256 {
+		return invalid("too many hosts (max 256)")
+	}
+	for n, ip := range p.Hosts {
+		if !validName(n) {
+			return invalid("invalid host name %q", n)
+		}
+		if a, err := netip.ParseAddr(ip); err != nil || a.Zone() != "" {
+			return invalid("invalid IP %q for host %q", ip, n)
 		}
 	}
 	switch {
@@ -328,8 +384,8 @@ func (s *Store) List() ([]*Profile, error) {
 func (s *Store) Import(typ, name, id, content string) (*Profile, error) {
 	p := &Profile{
 		ID: id, Name: name, Type: typ, Color: DefaultColor,
-		Killswitch: Killswitch{true, true, true},
-		Tags:       []string{}, Scope: Scope{[]string{}, []string{}, []string{}}, DNS: DNS{Servers: []string{}},
+		Killswitch: Killswitch{Enabled: true, AllowInternet: true, BlockIPv6: true},
+		Tags:       []string{}, Scope: Scope{[]string{}, []string{}, []string{}, []string{}}, DNS: DNS{Servers: []string{}, Domains: []string{}},
 	}
 	if p.ID == "" {
 		p.ID = Slug(name)
@@ -355,6 +411,9 @@ func (s *Store) Import(typ, name, id, content string) (*Profile, error) {
 			return nil, err
 		}
 		clean = c.Sanitized
+		for _, a := range c.DNS {
+			p.DNS.Servers = append(p.DNS.Servers, a.String())
+		}
 		p.Secrets.KeyringRef = "vpn-tui/" + p.ID
 	default:
 		return nil, invalid("unknown type")
@@ -433,6 +492,12 @@ func (s *Store) Update(id string, u Update) (*Profile, error) {
 	}
 	if u.DNS != nil {
 		p.DNS = *u.DNS
+	}
+	if u.Engagement != nil {
+		p.Engagement = *u.Engagement
+	}
+	if u.Hosts != nil {
+		p.Hosts = *u.Hosts
 	}
 	if err := p.validate(); err != nil {
 		return nil, err

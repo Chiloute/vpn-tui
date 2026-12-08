@@ -208,3 +208,48 @@ func TestReadConfig(t *testing.T) {
 		t.Fatal("symlink accepted")
 	}
 }
+
+func TestExtendedModel(t *testing.T) {
+	s := newStore(t)
+	w, err := s.Import("wireguard", "wg", "wg1", read(t, "../wg/testdata/client.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(w.DNS.Servers) == 0 {
+		t.Fatal("wg DNS not imported into dns.servers")
+	}
+	// legacy toml without the new fields loads with defaults
+	legacy := "id='old'\nname='o'\ntype='openvpn'\nconfig='client.ovpn'\ncolor='base0D'\n[killswitch]\nenabled=true\n"
+	if err := os.MkdirAll(filepath.Join(s.Root, "profiles/old"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Root, "profiles/old/profile.toml"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o, err := s.Get("old")
+	if err != nil || o.Killswitch.RequireScope || o.Killswitch.NAT || o.Engagement != (Engagement{}) || len(o.Hosts) != 0 || len(o.Scope.Forbidden) != 0 {
+		t.Fatalf("%v %+v", err, o)
+	}
+	bad := []Update{
+		{DNS: &DNS{Servers: []string{}, Force: true}},
+		{DNS: &DNS{Servers: []string{}, Domains: []string{"-x.com"}}},
+		{Engagement: &Engagement{NotBefore: "2026-02-01T00:00:00Z", NotAfter: "2026-01-01T00:00:00Z"}},
+		{Engagement: &Engagement{NotBefore: "yesterday"}},
+		{Hosts: &map[string]string{"a b": "1.1.1.1"}},
+		{Hosts: &map[string]string{"a.lab": "fe80::1%eth0"}},
+		{Scope: &Scope{Forbidden: []string{"10.0.0.1/8"}}},
+	}
+	for i, u := range bad {
+		if _, err := s.Update("wg1", u); err == nil {
+			t.Errorf("case %d accepted", i)
+		}
+	}
+	ok := Update{
+		Engagement: &Engagement{NotBefore: "2026-01-01T00:00:00Z", NotAfter: "2026-02-01T00:00:00+01:00", RecordEgress: true},
+		Hosts:      &map[string]string{"dc.lab.local": "10.0.0.5"},
+		Scope:      &Scope{Forbidden: []string{"10.0.0.0/24"}},
+	}
+	if _, err := s.Update("wg1", ok); err != nil {
+		t.Fatal(err)
+	}
+}

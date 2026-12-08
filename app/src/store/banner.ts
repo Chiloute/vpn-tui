@@ -16,9 +16,12 @@ export type Profile = {
   type: string;
   tags: string[];
   color: string;
-  scope: { cidrs: string[]; exclude: string[]; learned: string[] };
-  killswitch: { enabled: boolean; allow_internet: boolean; block_ipv6: boolean };
-  dns: { servers: string[]; force: boolean };
+  scope: { cidrs: string[]; exclude: string[]; learned: string[]; forbidden?: string[] };
+  killswitch: { enabled: boolean; allow_internet: boolean; block_ipv6: boolean; require_scope?: boolean; nat?: boolean };
+  dns: { servers: string[]; force: boolean; domains?: string[] };
+  engagement?: { not_before: string; not_after: string; record_egress: boolean };
+  hosts?: Record<string, string>;
+  remote?: string | null;
   has_secrets: boolean;
 };
 export type Busy = null | "up" | "down" | "reconnect" | "import" | "panic";

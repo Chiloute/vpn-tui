@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"unicode/utf8"
@@ -25,14 +26,60 @@ func nn(s []string) []string {
 	return s
 }
 
+// remote returns the first OpenVPN "host port" or the WireGuard Endpoint from the
+// stored (sanitized, secret-free) config, nil when unavailable.
+func remote(st *profile.Store, p *profile.Profile) any {
+	b, err := st.ReadConfig(p.ID)
+	if err != nil {
+		return nil
+	}
+	switch p.Type {
+	case profile.TypeOpenVPN:
+		if c, err := ovpn.Parse(b); err == nil && len(c.Remotes) > 0 {
+			return fmt.Sprintf("%s %d", c.Remotes[0].Host, c.Remotes[0].Port)
+		}
+	case profile.TypeWireGuard:
+		if c, err := wg.Parse(b); err == nil && len(c.Peers) > 0 && c.Peers[0].Endpoint != "" {
+			return c.Peers[0].Endpoint
+		}
+	}
+	return nil
+}
+
+// viewR is view plus the remote read from the stored config.
+func viewR(st *profile.Store, p *profile.Profile) map[string]any {
+	v := view(p)
+	v["remote"] = remote(st, p)
+	return v
+}
+
 func view(p *profile.Profile) map[string]any {
+	hosts := map[string]string{}
+	for k, v := range p.Hosts {
+		hosts[k] = v
+	}
 	return map[string]any{
 		"id": p.ID, "name": p.Name, "type": p.Type, "tags": nn(p.Tags), "color": p.Color,
-		"scope":       map[string]any{"cidrs": nn(p.Scope.CIDRs), "exclude": nn(p.Scope.Exclude), "learned": nn(p.Scope.Learned)},
-		"killswitch":  map[string]any{"enabled": p.Killswitch.Enabled, "allow_internet": p.Killswitch.AllowInternet, "block_ipv6": p.Killswitch.BlockIPv6},
-		"dns":         map[string]any{"servers": nn(p.DNS.Servers), "force": p.DNS.Force},
+		"scope":       map[string]any{"cidrs": nn(p.Scope.CIDRs), "exclude": nn(p.Scope.Exclude), "learned": nn(p.Scope.Learned), "forbidden": nn(p.Scope.Forbidden)},
+		"killswitch":  map[string]any{"enabled": p.Killswitch.Enabled, "allow_internet": p.Killswitch.AllowInternet, "block_ipv6": p.Killswitch.BlockIPv6, "require_scope": p.Killswitch.RequireScope, "nat": p.Killswitch.NAT},
+		"dns":         map[string]any{"servers": nn(p.DNS.Servers), "force": p.DNS.Force, "domains": nn(p.DNS.Domains)},
+		"engagement":  map[string]any{"not_before": p.Engagement.NotBefore, "not_after": p.Engagement.NotAfter, "record_egress": p.Engagement.RecordEgress},
+		"hosts":       hosts,
 		"has_secrets": p.Secrets.KeyringRef != "",
 	}
+}
+
+// merge decodes raw over a copy of cur; nil raw means "unchanged".
+func merge[T any](raw json.RawMessage, cur T) (*T, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cur); err != nil {
+		return nil, err
+	}
+	return &cur, nil
 }
 
 func fail(e error) *rpcError {
@@ -66,9 +113,9 @@ func (s *Server) profileMethod(method string, raw json.RawMessage) (res any, e *
 		ID, Type, Name, Color *string
 		Content               string
 		Tags                  *[]string
-		Scope                 *profile.Scope
-		Killswitch            *profile.Killswitch
-		DNS                   *profile.DNS
+		Scope, Killswitch     json.RawMessage
+		DNS, Engagement       json.RawMessage
+		Hosts                 *map[string]string
 	}
 	if len(raw) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(raw))
@@ -93,7 +140,7 @@ func (s *Server) profileMethod(method string, raw json.RawMessage) (res any, e *
 		}
 		out := make([]any, len(l))
 		for i, x := range l {
-			out[i] = view(x)
+			out[i] = viewR(st, x)
 		}
 		return map[string]any{"profiles": out}, nil, true
 	case "profile_import":
@@ -101,13 +148,30 @@ func (s *Server) profileMethod(method string, raw json.RawMessage) (res any, e *
 		if err != nil {
 			return nil, fail(err), true
 		}
-		return view(x), nil, true
+		return viewR(st, x), nil, true
 	case "profile_update":
-		x, err := st.Update(str(p.ID), profile.Update{Name: p.Name, Tags: p.Tags, Color: p.Color, Scope: p.Scope, Killswitch: p.Killswitch, DNS: p.DNS})
+		// Objects are merged over the stored values: absent keys keep them, so
+		// clients unaware of newer fields cannot wipe them.
+		cur, err := st.Get(str(p.ID))
 		if err != nil {
 			return nil, fail(err), true
 		}
-		return view(x), nil, true
+		u := profile.Update{Name: p.Name, Tags: p.Tags, Color: p.Color, Hosts: p.Hosts}
+		if u.Scope, err = merge(p.Scope, cur.Scope); err == nil {
+			if u.Killswitch, err = merge(p.Killswitch, cur.Killswitch); err == nil {
+				if u.DNS, err = merge(p.DNS, cur.DNS); err == nil {
+					u.Engagement, err = merge(p.Engagement, cur.Engagement)
+				}
+			}
+		}
+		if err != nil {
+			return nil, &rpcError{CodeInvalidPar, "invalid params"}, true
+		}
+		x, err := st.Update(str(p.ID), u)
+		if err != nil {
+			return nil, fail(err), true
+		}
+		return viewR(st, x), nil, true
 	case "profile_delete":
 		if err := st.Delete(str(p.ID)); err != nil {
 			return nil, fail(err), true

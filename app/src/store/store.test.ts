@@ -10,8 +10,8 @@ const status = (o: Partial<Status> = {}): Status => ({
   reconnect: { attempt: 0, max: 10 }, interface: null, rx_bytes: 0, tx_bytes: 0, ...o,
 });
 const profile = (id: string, o: any = {}) => ({
-  id, name: id, type: "openvpn", tags: [], color: "#fff", scope: { cidrs: [], exclude: [], learned: [] },
-  killswitch: true, dns: { servers: [], force: false }, has_secrets: false, ...o,
+  id, name: id, type: "openvpn", tags: [], color: "#fff", scope: { cidrs: [], exclude: [], learned: [], forbidden: [] },
+  killswitch: true, dns: { servers: [], force: false, domains: [] }, engagement: { not_before: "", not_after: "", record_egress: false }, hosts: {}, remote: null, has_secrets: false, ...o,
 });
 const ev = (kind: string, detail = "", p: string | null = "a"): RpcEvent => ({ time: "2026-01-01T10:00:00Z", profile: p, state: "armed", kind, detail });
 

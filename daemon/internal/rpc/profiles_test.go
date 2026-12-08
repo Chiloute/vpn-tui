@@ -78,11 +78,19 @@ func TestProfileRPC(t *testing.T) {
 	if m["result"].(map[string]any)["has_secrets"] != true {
 		t.Fatal(m)
 	}
+	if r, _ := m["result"].(map[string]any)["remote"].(string); r == "" {
+		t.Fatalf("no remote: %v", m)
+	}
 	if m = req(t, path, "profile_import", map[string]any{"type": "wireguard", "name": "w", "id": "w", "content": wgc}); code(m) != CodeImportRejected {
 		t.Fatalf("dup: %v", m)
 	}
 	m = req(t, path, "list", map[string]any{})
 	validate(t, m, "result_list")
+	for _, x := range m["result"].(map[string]any)["profiles"].([]any) {
+		if x.(map[string]any)["id"] == "thm" && x.(map[string]any)["remote"] == nil {
+			t.Fatal("thm remote missing")
+		}
+	}
 	if len(m["result"].(map[string]any)["profiles"].([]any)) != 2 {
 		t.Fatal(m)
 	}
@@ -157,7 +165,7 @@ func TestProfileUpdateKillswitch(t *testing.T) {
 		} else {
 			got = m["result"].(map[string]any)["killswitch"]
 		}
-		if !reflect.DeepEqual(got, any(ks)) {
+		if !reflect.DeepEqual(got, any(map[string]any{"enabled": true, "allow_internet": false, "block_ipv6": true, "require_scope": false, "nat": false})) {
 			t.Fatalf("killswitch = %v", got)
 		}
 	}
@@ -172,5 +180,41 @@ func TestProfileUpdateKillswitch(t *testing.T) {
 	}
 	if req(t, path, "profile_update", map[string]any{"id": "w", "killswitch": map[string]any{"enabled": true, "allow_internet": true, "block_ipv6": true, "bogus": 1}})["error"] == nil {
 		t.Fatal("unknown field accepted")
+	}
+}
+
+func TestProfileUpdateKeepsNewFields(t *testing.T) {
+	path, _ := startStore(t)
+	req(t, path, "profile_import", map[string]any{"type": "wireguard", "name": "w", "id": "w", "content": rd(t, "../wg/testdata/client.conf")})
+	m := req(t, path, "profile_update", map[string]any{"id": "w",
+		"scope":      map[string]any{"cidrs": []string{"10.0.0.0/8"}, "exclude": []string{}, "learned": []string{}, "forbidden": []string{"10.1.0.0/16"}},
+		"killswitch": map[string]any{"enabled": true, "allow_internet": false, "block_ipv6": true, "require_scope": true, "nat": true},
+		"dns":        map[string]any{"servers": []string{"1.1.1.1"}, "force": true, "domains": []string{"lab.local"}}})
+	validate(t, m, "result_profile_update")
+	if m["error"] != nil {
+		t.Fatal(m)
+	}
+	// old-shape objects must not wipe the new fields
+	m = req(t, path, "profile_update", map[string]any{"id": "w",
+		"scope":      map[string]any{"cidrs": []string{"10.2.0.0/16"}, "exclude": []string{}, "learned": []string{}},
+		"killswitch": map[string]any{"enabled": true, "allow_internet": true, "block_ipv6": true},
+		"dns":        map[string]any{"servers": []string{"9.9.9.9"}, "force": true}})
+	validate(t, m, "result_profile_update")
+	r := m["result"].(map[string]any)
+	if !reflect.DeepEqual(r["scope"].(map[string]any)["forbidden"], []any{"10.1.0.0/16"}) ||
+		r["killswitch"].(map[string]any)["require_scope"] != true || r["killswitch"].(map[string]any)["nat"] != true ||
+		!reflect.DeepEqual(r["dns"].(map[string]any)["domains"], []any{"lab.local"}) ||
+		r["scope"].(map[string]any)["cidrs"].([]any)[0] != "10.2.0.0/16" {
+		t.Fatalf("new fields wiped: %v", r)
+	}
+	// explicit values, including empty lists, replace
+	m = req(t, path, "profile_update", map[string]any{"id": "w",
+		"scope":      map[string]any{"cidrs": []string{}, "exclude": []string{}, "learned": []string{}, "forbidden": []string{}},
+		"killswitch": map[string]any{"enabled": true, "allow_internet": true, "block_ipv6": true, "require_scope": false, "nat": false},
+		"dns":        map[string]any{"servers": []string{"9.9.9.9"}, "force": true, "domains": []string{}}})
+	r = m["result"].(map[string]any)
+	if len(r["scope"].(map[string]any)["forbidden"].([]any)) != 0 || r["killswitch"].(map[string]any)["nat"] != false ||
+		len(r["dns"].(map[string]any)["domains"].([]any)) != 0 {
+		t.Fatalf("explicit values not applied: %v", r)
 	}
 }
