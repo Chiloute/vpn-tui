@@ -185,6 +185,14 @@ for (const size of sizes) {
   });
 }
 
+test("error event after start raises an error notification", async () => {
+  const s = fakeStore({ profiles: [prof("a")] });
+  await mount(s);
+  s.set({ events: [{ time: new Date().toISOString(), profile: "a", state: "armed", kind: "error", detail: "boom" }] });
+  await frames();
+  expect(notifications().some((n) => n.kind === "error" && n.message === "a: error boom")).toBe(true);
+});
+
 test("spinner: label while busy", async () => {
   const s = fakeStore({ profiles: [prof("a")], busy: "up" });
   await mount(s);

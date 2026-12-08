@@ -113,7 +113,7 @@ function PanicModal(props: { open: boolean; onDismiss: () => void }) {
   );
 }
 
-const NOTIFY_KINDS = new Set(["drop", "lock", "scope_learned"]);
+const NOTIFY_KINDS = new Set(["drop", "lock", "scope_learned", "error"]);
 
 function Body() {
   const renderer = useRenderer();
