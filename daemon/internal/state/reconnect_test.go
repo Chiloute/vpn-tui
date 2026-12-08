@@ -120,6 +120,9 @@ func validJournal(t *testing.T, dir string) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if m, ok := v.(map[string]any); ok {
+			delete(m, "prev") // journal-only hash chain field, never sent over RPC
+		}
 		if err := sch.Validate(v); err != nil {
 			t.Fatalf("invalid event %s: %v", line, err)
 		}
