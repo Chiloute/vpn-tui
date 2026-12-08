@@ -3,8 +3,10 @@ package driver
 import (
 	"context"
 	"errors"
+	"io"
 	"net/netip"
 	"reflect"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,9 +21,15 @@ type fakeDNS struct {
 	applied int
 	reverts int
 	err     error
+	name    string
 }
 
-func (f *fakeDNS) Name() string { return "fake" }
+func (f *fakeDNS) Name() string {
+	if f.name != "" {
+		return f.name
+	}
+	return "fake"
+}
 func (f *fakeDNS) Apply(_ context.Context, _ string, s []netip.Addr, d []string, force bool) error {
 	f.applied++
 	f.servers, f.domains, f.force = s, d, force
@@ -73,5 +81,53 @@ func TestWithDNS(t *testing.T) {
 	}
 	if _, w = withDNS(ctx, nil, &profile.Profile{}, nil, stop); w != nil {
 		t.Fatalf("%v", w)
+	}
+}
+
+type fakeStub struct{ closed int }
+
+func (f *fakeStub) Close() error { f.closed++; return nil }
+
+func TestWithDNSHosts(t *testing.T) {
+	pushedWait = 50 * time.Millisecond
+	fs := &fakeStub{}
+	var gotH map[string]string
+	var gotU []netip.AddrPort
+	var startErr error
+	var gotC func(string, string, syscall.RawConn) error
+	startStub = func(h map[string]string, u []netip.AddrPort, c func(string, string, syscall.RawConn) error) (io.Closer, error) {
+		gotH, gotU, gotC = h, u, c
+		return fs, startErr
+	}
+	stop := func() error { return nil }
+	ctx := context.Background()
+	p := &profile.Profile{Hosts: map[string]string{"box.htb": "10.10.11.42", "x": "10.0.0.1"}, DNS: profile.DNS{Domains: []string{"corp.lan"}}}
+
+	// no tunnel servers: the stub starts without upstream (REFUSED), no system fallback
+	f := &fakeDNS{name: "resolvectl"}
+	st, w := withDNS(ctx, f, p, nil, stop)
+	if len(w) != 1 || gotC == nil || !reflect.DeepEqual(f.servers, []netip.Addr{netip.MustParseAddr("127.0.0.153")}) ||
+		!reflect.DeepEqual(f.domains, []string{"corp.lan", "box.htb", "x"}) || gotH["box.htb"] != "10.10.11.42" {
+		t.Fatalf("%+v %v", f, w)
+	}
+	if len(gotU) != 0 {
+		t.Fatalf("%v", gotU)
+	}
+	if st(); fs.closed != 1 || f.reverts != 1 {
+		t.Fatal("Down must revert and stop the stub")
+	}
+
+	// profile servers become the upstreams
+	p.DNS.Servers = []string{"10.0.0.1"}
+	withDNS(ctx, &fakeDNS{}, p, nil, stop)
+	if !reflect.DeepEqual(gotU, []netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:53")}) {
+		t.Fatalf("%v", gotU)
+	}
+
+	// stub start failure: warning, profile servers applied as before
+	startErr = errors.New("boom")
+	f = &fakeDNS{}
+	if _, w = withDNS(ctx, f, p, nil, stop); len(w) != 1 || !reflect.DeepEqual(f.servers, []netip.Addr{netip.MustParseAddr("10.0.0.1")}) {
+		t.Fatalf("%+v %v", f, w)
 	}
 }

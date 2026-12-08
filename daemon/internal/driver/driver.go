@@ -5,12 +5,16 @@ package driver
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/netip"
 	"slices"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Chiloute/vpn-tui/daemon/internal/dns"
+	"github.com/Chiloute/vpn-tui/daemon/internal/dnsstub"
 	"github.com/Chiloute/vpn-tui/daemon/internal/netinfo"
 	"github.com/Chiloute/vpn-tui/daemon/internal/ovpn"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
@@ -28,9 +32,16 @@ var ErrSecrets = errors.New("missing secrets")
 // pushedWait bounds the wait for the server-pushed DNS after CONNECTED (var for tests).
 var pushedWait = 200 * time.Millisecond
 
+// startStub is a var for tests. Relay sockets are bound to Iface: they fail closed when the link is down.
+var startStub = func(h map[string]string, u []netip.AddrPort, control func(string, string, syscall.RawConn) error) (io.Closer, error) {
+	return dnsstub.Start(dnsstub.Addr, h, u, control)
+}
+
 // withDNS applies the DNS on Iface and returns stop preceded by a best-effort Revert, plus warnings for
 // the user. Servers: the profile's if any, else the pushed ones (pushed may be nil); domains: profile
-// plus pushed. A failure never kills the tunnel (nft already blocks 53/853 outside it).
+// plus pushed. With profile hosts, a local stub (dnsstub) answers them and relays the rest to those servers
+// only, through Iface (none: REFUSED); it is then the only server applied, and the exact host names join
+// the (routing) domains. A failure never kills the tunnel (nft already blocks 53/853 outside it).
 func withDNS(ctx context.Context, b dns.Backend, p *profile.Profile, pushed func() ovpn.Pushed, stop func() error) (func() error, []string) {
 	var addrs []netip.Addr
 	for _, s := range p.DNS.Servers {
@@ -53,7 +64,7 @@ func withDNS(ctx context.Context, b dns.Backend, p *profile.Profile, pushed func
 	if len(addrs) == 0 {
 		addrs = pu.DNS
 	}
-	if len(addrs) == 0 {
+	if len(addrs) == 0 && len(p.Hosts) == 0 {
 		return stop, nil
 	}
 	doms := slices.Clone(p.DNS.Domains)
@@ -67,13 +78,40 @@ func withDNS(ctx context.Context, b dns.Backend, p *profile.Profile, pushed func
 		return stop, []string{"DNS: no resolvectl/resolvconf available, DNS not applied"}
 	}
 	var warns []string
+	var stub io.Closer
+	if len(p.Hosts) > 0 {
+		var aps []netip.AddrPort
+		for _, a := range addrs {
+			aps = append(aps, netip.AddrPortFrom(a, 53))
+		}
+		if len(aps) == 0 {
+			warns = append(warns, "hosts: no tunnel DNS server, other names are refused by the stub")
+		}
+		if st, err := startStub(p.Hosts, aps, dnsstub.BindToDevice(Iface)); err != nil {
+			slog.Warn("dns: cannot start hosts resolver", "profile", p.ID, "err", err)
+			warns = append(warns, "DNS: cannot start the hosts resolver, profile hosts not resolved")
+		} else {
+			stub, addrs = st, []netip.Addr{dnsstub.Self}
+			for n := range p.Hosts {
+				if d := strings.ToLower(strings.TrimSuffix(n, ".")); !slices.Contains(doms, d) {
+					doms = append(doms, d)
+				}
+			}
+		}
+	}
+	if len(addrs) == 0 {
+		return stop, warns
+	}
 	if err := b.Apply(ctx, Iface, addrs, doms, p.DNS.Force); err != nil {
 		slog.Warn("dns: cannot apply", "profile", p.ID, "err", err)
-		warns = []string{"DNS: cannot apply via " + b.Name() + ", DNS not applied"}
+		warns = append(warns, "DNS: cannot apply via "+b.Name()+", DNS not applied")
 	}
 	return func() error {
 		if err := b.Revert(context.WithoutCancel(ctx), Iface); err != nil {
 			slog.Warn("dns: cannot revert", "err", err)
+		}
+		if stub != nil {
+			stub.Close()
 		}
 		return stop()
 	}, warns

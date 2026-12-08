@@ -129,6 +129,17 @@ At launch, the daemon writes a runtime configuration from the stored one. It rem
 
 The daemon builds the interface and the routing itself, through netlink. For a full tunnel (`AllowedIPs` covering the default route) it sets up `fwmark 51820` rules, like `wg-quick`.
 
+## Hosts DNS stub
+
+When a profile has `hosts`, the daemon runs a small DNS server (`dnsstub`) while the tunnel is up. This is a network surface, kept narrow:
+
+- It listens on `127.0.0.153:53` (UDP and TCP) only, never on a wildcard address. It needs `CAP_NET_BIND_SERVICE`.
+- It answers `A` and `AAAA` for the exact names of `hosts` (case-insensitive), authoritative, TTL 60, from the validated profile. The wrong family gets an empty `NOERROR`. No answer is ever invented for another name.
+- Other names are relayed only to the tunnel's DNS servers (profile servers, else pushed ones), never to the system resolvers. Relay sockets are bound to `vpntui0` (`SO_BINDTODEVICE`), so a query cannot leave outside the tunnel and fails closed when the link is down. The reply must carry the same ID and question, or it is ignored; a truncated UDP reply is retried over TCP; 2 s budget, 4096 bytes at most. Without tunnel upstream the answer is `REFUSED` (the client then tries its next nameserver, as without `hosts`).
+- One question per query, UDP queries over 512 bytes are `REFUSED`. At most 48 UDP queries and 16 TCP connections in flight (excess UDP is answered `REFUSED`); TCP has a 2 s idle and 10 s total deadline. Malformed packets get `FORMERR` or nothing.
+- It refuses to start on a non-loopback address.
+- The requested names are never logged (debug logs only the query type).
+
 ## Secrets
 
 1. **At import**, the client extracts the secrets before anything is sent: the `<auth-user-pass>` block of OpenVPN, its private `<key>`, `<tls-auth>`, `<tls-crypt>` and `<tls-crypt-v2>` blocks (each replaced in the file by `<key>\n@keyring\n</key>`, same tag; the public `<ca>` and `<cert>` stay), `PrivateKey` and `PresharedKey` of WireGuard. The daemon never receives them at import, and rejects a file that still contains `<auth-user-pass>`. Plaintext private blocks are still accepted, so profiles imported before this change keep working: re-import them to move their key to the keyring.
@@ -147,7 +158,7 @@ The NixOS module (`nix/module.nix`) applies these options to `vpn-tuid.service` 
 
 | Option | Value |
 | --- | --- |
-| `CapabilityBoundingSet` | `CAP_NET_ADMIN CAP_NET_RAW` |
+| `CapabilityBoundingSet` | `CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE` (the last one only to bind port 53 of the hosts DNS stub) |
 | `AmbientCapabilities` | empty |
 | `NoNewPrivileges` | `true` |
 | `ProtectSystem` | `strict` |
@@ -192,7 +203,7 @@ Only `down`, `panic_off` and `vpn-tuid --panic-off` remove the table.
 - **Routes and the kill switch.** The allowlist accepts `route ... net_gateway`, `redirect-gateway` with `bypass-dhcp`, `bypass-dns` or `local`, and OpenVPN applies the routes pushed by the server unless the file has `route-nopull`. The daemon does not filter routes. Traffic can be steered outside the tunnel at the routing level. Only the firewall stops it, through `scope`, `allow_internet` and `block_ipv6`. With an empty scope and `allow_internet = true`, only IPv6 is stopped (if `block_ipv6` is on) while the tunnel is up.
 - **No reconnection after a daemon restart.** Secrets are not persisted. After a restart, a tunnel that survived is adopted (`resumed`), but if it drops, the daemon locks (kill switch on) or disarms (off) and does not reconnect. Run `up` again.
 - **`vpn-tuid --panic-off` needs the daemon stopped.** The command does not signal the daemon and does not touch its memory. A running daemon keeps its session and its reconnection loop, and can apply the lock again.
-- **DNS pushed by an OpenVPN server is ignored.** The daemon runs no `up` script. It only applies the DNS of the profile (`dns.servers`) through `resolvectl`. Without it, DNS queries go to the system resolver, outside the tunnel, unless `dns.force` or `allow_internet = false` blocks them.
+- **DNS pushed by an OpenVPN server.** The daemon runs no `up` script; it applies the DNS of the profile (`dns.servers`) through `resolvectl`, or the pushed servers when the profile has none. Without it, DNS queries go to the system resolver, outside the tunnel, unless `dns.force` or `allow_internet = false` blocks them.
 - **OpenVPN integration.** Real OpenVPN runs in two places: `scripts/it-ovpn.sh`, which needs `/dev/net/tun` and exits with 77 otherwise, and the `killswitch` VM test, which brings an OpenVPN profile up against a test server. Unit tests use a fake `openvpn`.
 - **WireGuard handshake wait is fixed at 10 s.** `up` fails after that delay. `--handshake-timeout` (180 s) is a different setting: it detects a dead tunnel after the connection is up.
 - **`up /bin/sh` is refused only by the daemon.** The client does not validate directives. It sends the file and shows the daemon error.

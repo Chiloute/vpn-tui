@@ -34,7 +34,8 @@
   ] ++ lib.optional (cfg.egressUrl != "") "--egress-url ${lib.escapeShellArg cfg.egressUrl}";
 
   hardening = {
-    CapabilityBoundingSet = "CAP_NET_ADMIN CAP_NET_RAW";
+    # CAP_NET_BIND_SERVICE: the profile-hosts DNS stub binds 127.0.0.153:53.
+    CapabilityBoundingSet = "CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE";
     AmbientCapabilities = "";
     NoNewPrivileges = true;
     ProtectSystem = "strict";

@@ -79,7 +79,11 @@ The servers are applied to the `vpntui0` interface with `resolvectl` (systemd-re
 - `force = false`: the servers only serve the domains routed to the interface (`default-route` false).
 - `force = true`: domain `~.` and DNS default route on the interface, and the firewall drops ports 53 and 853 (UDP and TCP) outside the tunnel.
 
-The DNS pushed by an OpenVPN server is not applied (see [security.md](security.md#known-limits)).
+#### `hosts`
+
+A table `name = "IP"` (for example `"box.htb" = "10.10.11.42"`). While the tunnel is up, a stub DNS server of the daemon on `127.0.0.153:53` answers these names (`A`/`AAAA`, TTL 60) and is the only server applied to `vpntui0`. The domains applied are those of `dns.domains`, the pushed ones and each exact host name (`box.htb`, not `htb`), so only those names go to the stub unless `dns.force` is set. Other names are relayed, through the tunnel interface only, to `dns.servers`, else the pushed servers; with none, they answer `REFUSED` and a warning is raised; with `dns.force`, only the host names then resolve. The system resolvers are never used. If the stub cannot start, a warning is raised and the DNS is applied as without `hosts`. Without `hosts`, nothing changes.
+
+The DNS pushed by an OpenVPN server is applied only when `dns.servers` is empty (see [security.md](security.md#known-limits)).
 
 #### `secrets.keyring_ref`
 

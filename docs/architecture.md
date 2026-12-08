@@ -53,6 +53,7 @@ flowchart LR
 | `health` | Reconnection backoff. |
 | `kernel` | Host probes for reconciliation (table present, interface present, PID alive). An error is read as "present" so that the daemon locks. |
 | `dns` | Applies the profile DNS to the tunnel interface with `resolvectl`. |
+| `dnsstub` | DNS server on `127.0.0.153:53` for the profile `hosts`; relays the rest to the tunnel DNS. |
 | `netinfo` | Read-only netlink helpers (tunnel IPv4, routes). |
 
 The daemon calls neither `nft` nor `iptables`. It talks to the kernel through netlink libraries. The only external programs it starts are `openvpn` and `resolvectl`.
@@ -191,6 +192,16 @@ Armed ruleset. Rules are evaluated in this order; conditional rules appear only 
 | 9 | `drop` | output, forward | `allow_internet = false` |
 
 Rule 6 lets the system resolvers listed in `resolv.conf` (often IPv6 addresses of the home router) answer. In that mode IPv4 DNS already leaves outside the tunnel; without it, resolvers that wait for every server stall (for example the reverse DNS of `nmap`).
+
+### DNS with `hosts`
+
+```text
+app -> systemd-resolved / resolvconf -> 127.0.0.153:53 (dnsstub)
+         box.htb  -> A 10.10.11.42 (from the profile, TTL 60)
+         other    -> upstream: dns.servers | pushed, via vpntui0 only (2 s); none: REFUSED
+```
+
+The driver starts the stub in `withDNS`, applies `servers = [127.0.0.153]` and stops it after the DNS revert when the tunnel goes down.
 
 Example with `allow_internet = true`, `block_ipv6 = true`, `dns.force = true` (`armed_allowtrue_v6true_dnstrue.nft`):
 
