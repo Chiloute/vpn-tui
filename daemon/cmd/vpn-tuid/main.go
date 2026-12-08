@@ -23,6 +23,7 @@ import (
 	"github.com/Chiloute/vpn-tui/daemon/internal/dns"
 	"github.com/Chiloute/vpn-tui/daemon/internal/driver"
 	"github.com/Chiloute/vpn-tui/daemon/internal/events"
+	"github.com/Chiloute/vpn-tui/daemon/internal/evidence"
 	"github.com/Chiloute/vpn-tui/daemon/internal/health"
 	"github.com/Chiloute/vpn-tui/daemon/internal/isolate"
 	"github.com/Chiloute/vpn-tui/daemon/internal/kernel"
@@ -56,6 +57,8 @@ func main() {
 	resolvectl := flag.String("resolvectl", "", "resolvectl binary (default: looked up in PATH; none found: profile DNS disabled)")
 	resolvconf := flag.String("resolvconf", "", "resolvconf binary (default: looked up in PATH; fallback when resolvectl is unusable)")
 	egressURL := flag.String("egress-url", "", "URL answering the caller's public IP (<= 64 bytes), fetched through the tunnel when a profile records egress; host must be an IP literal; empty: disabled")
+	tcpdump := flag.String("tcpdump", "", "tcpdump binary for evidence recording (default: looked up in PATH; none found: profiles with evidence.enabled cannot go up)")
+	evDir := flag.String("evidence-dir", "", "evidence directory (default <state-dir>/evidence)")
 	verifyJ := flag.Bool("verify-journal", false, "check the events journal hash chain (uses --cache-dir); exit 1 at the first altered line")
 	ver := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
@@ -76,7 +79,13 @@ func main() {
 	if *resolvconf == "" {
 		*resolvconf, _ = exec.LookPath("resolvconf")
 	}
-	o := opts{resolvectl: *resolvectl, resolvconf: *resolvconf, socket: *socket, group: *group, stateDir: *stateDir, runDir: *runDir, cacheDir: *cacheDir, openvpn: *openvpn,
+	if *tcpdump == "" {
+		*tcpdump, _ = exec.LookPath("tcpdump")
+	}
+	if *evDir == "" {
+		*evDir = filepath.Join(*stateDir, "evidence")
+	}
+	o := opts{tcpdump: *tcpdump, evidenceDir: *evDir, resolvectl: *resolvectl, resolvconf: *resolvconf, socket: *socket, group: *group, stateDir: *stateDir, runDir: *runDir, cacheDir: *cacheDir, openvpn: *openvpn,
 		ovpnUser: *ovpnUser, ovpnGroup: *ovpnGroup, marker: *marker, connTimeout: *connTimeout, idle: *idle,
 		maxBackoff: *maxBackoff, hsTimeout: *hsTimeout, journalAge: *journalAge, maxAttempts: *maxAttempts, egressURL: *egressURL}
 	var err error
@@ -97,9 +106,9 @@ func main() {
 }
 
 type opts struct {
-	resolvectl, resolvconf, socket, group, stateDir, runDir, cacheDir, openvpn, ovpnUser, ovpnGroup, marker, egressURL string
-	connTimeout, idle, maxBackoff, hsTimeout, journalAge                                                               time.Duration
-	maxAttempts                                                                                                        int
+	resolvectl, resolvconf, socket, group, stateDir, runDir, cacheDir, openvpn, ovpnUser, ovpnGroup, marker, egressURL, tcpdump, evidenceDir string
+	connTimeout, idle, maxBackoff, hsTimeout, journalAge                                                                                     time.Duration
+	maxAttempts                                                                                                                              int
 }
 
 func (o opts) journal() string { return filepath.Join(o.cacheDir, "events.jsonl") }
@@ -118,6 +127,7 @@ func (o opts) manager(store *profile.Store, be dns.Backend) *state.Manager {
 		MarkerPath:  o.marker,
 		DeleteIface: kernel.DeleteIface,
 		Exec:        isolate.New(),
+		TcpdumpBin:  o.tcpdump, EvidenceRoot: o.evidenceDir,
 	}
 	if o.egressURL != "" {
 		m.Egress = egressFetch(o.egressURL, bindToDevice)
@@ -175,6 +185,7 @@ func run(o opts) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	go mgr.Bus.RunPurge(ctx, o.journalAge, time.Hour) // purges immediately, then hourly
+	go purgeEvidenceLoop(ctx, store, o.evidenceDir, time.Hour)
 	// Align with the host before accepting any connection; on error Reconcile has already locked.
 	outcome, rerr := mgr.Reconcile(ctx, kernel.Kernel{}, store.Get)
 	if rerr != nil {
@@ -189,7 +200,50 @@ func run(o opts) error {
 	if owned {
 		defer os.Remove(o.socket)
 	}
-	return serve(ctx, srv, ln)
+	err = serve(ctx, srv, ln)
+	mgr.Shutdown() // seal the evidence; firewall and tunnel stay as they are
+	return err
+}
+
+// purgeEvidence applies a retention to every profile directory under root: the profile's own when the
+// store still has it, else the defaults (a deleted profile's evidence must not stay forever).
+func purgeEvidence(store *profile.Store, root string, now time.Time) {
+	ents, err := os.ReadDir(root)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Error("evidence purge", "err", err)
+		}
+		return
+	}
+	def := profile.DefaultEvidence()
+	ret := map[string][2]int{}
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		r := [2]int{def.RetentionDaysPcap, def.RetentionDaysFlows}
+		if p, err := store.Get(e.Name()); err == nil {
+			r = [2]int{p.Evidence.RetentionDaysPcap, p.Evidence.RetentionDaysFlows}
+		}
+		ret[e.Name()] = r
+	}
+	if _, err := evidence.PurgeAll(root, now, ret); err != nil {
+		slog.Error("evidence purge", "err", err)
+	}
+}
+
+// purgeEvidenceLoop purges immediately, then every period, until ctx is done.
+func purgeEvidenceLoop(ctx context.Context, store *profile.Store, root string, period time.Duration) {
+	t := time.NewTicker(period)
+	defer t.Stop()
+	for {
+		purgeEvidence(store, root, time.Now())
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }
 
 // serve runs until ctx is done. It never disarms on exit (restart, rebuild): firewall, tunnel and

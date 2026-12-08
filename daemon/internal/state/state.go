@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Chiloute/vpn-tui/daemon/internal/events"
+	"github.com/Chiloute/vpn-tui/daemon/internal/evidence"
 	"github.com/Chiloute/vpn-tui/daemon/internal/health"
 	"github.com/Chiloute/vpn-tui/daemon/internal/netinfo"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
@@ -39,6 +40,8 @@ var (
 
 	ErrScopeRequired     = errors.New("scope required: killswitch.require_scope is set and scope.cidrs is empty")
 	ErrOutsideEngagement = errors.New("outside the engagement window")
+
+	ErrEvidenceUnavailable = errors.New("evidence recording is enabled for this profile but tcpdump is not available (set --tcpdump)")
 )
 
 type Endpoint struct {
@@ -125,6 +128,28 @@ type Status struct {
 	Max        int
 	Iface      string
 	Rx, Tx     uint64
+	Evidence   evidence.Status
+}
+
+// Recorder is one evidence session (satisfied by *evidence.Recorder).
+type Recorder interface {
+	Stop()
+	Status() evidence.Status
+}
+
+// EvidenceStarter starts a Recorder; the default is evidence.Start.
+type EvidenceStarter interface {
+	Start(context.Context, evidence.RecorderConfig) (Recorder, error)
+}
+
+type realEvidence struct{}
+
+func (realEvidence) Start(ctx context.Context, c evidence.RecorderConfig) (Recorder, error) {
+	r, err := evidence.Start(ctx, c)
+	if err != nil {
+		return nil, err // never a typed-nil Recorder
+	}
+	return r, nil
 }
 
 // NeedsResolver is optionally implemented by a Driver: false when no DNS resolution is needed (literal IPs only).
@@ -248,6 +273,10 @@ type Manager struct {
 	WatchRoutes func(context.Context) <-chan struct{}                   // default netinfo.WatchRoutes
 	Egress      func(ctx context.Context, iface string) (string, error) // nil = disabled
 
+	Evidence     EvidenceStarter // nil = evidence.Start
+	TcpdumpBin   string          // required to Up a profile with evidence.enabled
+	EvidenceRoot string          // e.g. /var/lib/vpn-tui/evidence
+
 	attempt, max int                // protected by smu
 	gen          atomic.Int64       // bumped by every Up/Down/PanicOff; stale commits are dropped
 	upCancel     context.CancelFunc // protected by smu; aborts the driver Up in flight (Down/PanicOff)
@@ -258,6 +287,15 @@ type Manager struct {
 	state string
 	since time.Time
 	leaks []string // current route leaks; protected by smu
+
+	// Evidence recorder, protected by smu. Stop can take up to 30 s, so it never runs under mu/smu: set()
+	// detaches the recorder and stops it in a goroutine; recDone is closed when the last such stop is over
+	// (stops are chained, and a new recorder waits for it: one active at a time).
+	rec     Recorder
+	recDone chan struct{}
+	recErr  string     // last evidence error when no recorder is running
+	shut    bool       // Shutdown ran: no new recorder
+	evMu    sync.Mutex // serializes startEvidence; never held with mu or smu while waiting
 
 	execOn  bool     // the exec namespace exists and the firewall lets it out; protected by smu
 	execDNS []string // resolvers written for it
@@ -293,6 +331,10 @@ func (m *Manager) Status() Status {
 			st.Rx, st.Tx = s.tun.Stats()
 		}
 	}
+	st.Evidence.LastError = m.recErr
+	if m.rec != nil {
+		st.Evidence = m.rec.Status()
+	}
 	return st
 }
 
@@ -305,6 +347,7 @@ func (m *Manager) set(state string, s *session) {
 	m.state, m.sess = state, s
 	if state != Armed {
 		m.leaks = nil
+		m.detachRecLocked()
 		if m.execOn { // the namespace never outlives the armed tunnel
 			m.execOn = false
 			if err := m.execTeardown(); err != nil {
@@ -333,6 +376,144 @@ func (m *Manager) set(state string, s *session) {
 			m.emitLocked("error", "persist state: "+err.Error())
 		}
 	}
+}
+
+// detachRecLocked (smu held) takes the recorder out of the manager and stops it in the background.
+func (m *Manager) detachRecLocked() {
+	m.recErr = ""
+	if rec := m.rec; rec != nil {
+		m.rec = nil
+		m.chainStopLocked(rec)
+	}
+}
+
+// chainStopLocked (smu held) stops rec in a goroutine, after the previous such stop: Stop can take
+// 30 s, so it never runs under mu or smu. recDone is closed when the last queued stop is over.
+func (m *Manager) chainStopLocked(rec Recorder) {
+	prev, done := m.recDone, make(chan struct{})
+	m.recDone = done
+	go func() {
+		if prev != nil {
+			<-prev
+		}
+		rec.Stop()
+		close(done)
+	}()
+}
+
+// startEvidence runs in its own goroutine (afterArm), holding neither mu nor smu while it waits or
+// starts: evidence.Start recovers orphans, walks the quota and may wait 30 s for the previous recorder.
+// evMu serializes starts (one recorder at a time); the result is committed under smu only if the
+// session is still the armed one, else the new recorder is stopped. A failure is reported (event and
+// status) but never cuts the tunnel: recording must not interrupt a test in progress.
+func (m *Manager) startEvidence(s *session) {
+	if !s.p.Evidence.Enabled {
+		return
+	}
+	m.evMu.Lock()
+	defer m.evMu.Unlock()
+	current := func() bool { // smu held
+		return !m.shut && m.state == Armed && m.sess != nil && m.sess.ctx == s.ctx
+	}
+	m.smu.Lock()
+	if !current() {
+		m.smu.Unlock()
+		return
+	}
+	m.detachRecLocked()
+	wait := m.recDone
+	m.smu.Unlock()
+	if wait != nil {
+		<-wait // the previous recorder is fully stopped
+	}
+	var scope, excl []netip.Prefix
+	for _, c := range s.p.Scope.CIDRs {
+		if pf, err := netip.ParsePrefix(c); err == nil {
+			scope = append(scope, pf)
+		}
+	}
+	for _, c := range s.p.Scope.Exclude {
+		if pf, err := netip.ParsePrefix(c); err == nil {
+			excl = append(excl, pf)
+		}
+	}
+	l4, _ := netip.ParseAddr(s.lhost)
+	l6, _ := netip.ParseAddr(s.lhost6)
+	e := s.p.Evidence
+	onErr := func(msg string) {
+		if !strings.HasPrefix(msg, "evidence:") {
+			msg = "evidence: " + msg
+		}
+		m.emit("error", msg)
+	}
+	st := m.Evidence
+	if st == nil {
+		st = realEvidence{}
+	}
+	rec, err := st.Start(context.Background(), evidence.RecorderConfig{
+		Root: m.EvidenceRoot, Profile: s.p.ID, Iface: s.iface, Scope: scope, Exclude: excl, LHOST4: l4, LHOST6: l6,
+		Settings: evidence.Settings{FullPayload: e.FullPayload, Recipients: e.Recipients, RotateMinutes: e.RotateMinutes,
+			RotateMB: e.RotateMB, MaxMB: e.MaxMB},
+		TcpdumpBin: m.TcpdumpBin, Now: m.Now, OnEvent: m.emit, OnError: onErr,
+	})
+	m.smu.Lock()
+	defer m.smu.Unlock()
+	switch {
+	case err != nil:
+		if current() {
+			m.recErr = "evidence: " + err.Error()
+			m.emitLocked("error", m.recErr)
+		}
+	case !current(): // Down/PanicOff/lock/Shutdown ran meanwhile
+		m.chainStopLocked(rec)
+	default:
+		m.rec = rec
+	}
+}
+
+// Shutdown stops the evidence recorder (sealing what it holds) at daemon exit. It never touches the
+// firewall or the tunnel, and waits at most shutdownWait.
+func (m *Manager) Shutdown() {
+	m.smu.Lock()
+	m.shut = true // a start in flight stops its recorder instead of committing it
+	m.detachRecLocked()
+	done := m.recDone
+	m.smu.Unlock()
+	t := time.NewTimer(shutdownWait)
+	defer t.Stop()
+	if done != nil {
+		select {
+		case <-done:
+		case <-t.C:
+			return
+		}
+	}
+	locked := make(chan struct{})
+	go func() { m.evMu.Lock(); m.evMu.Unlock(); close(locked) }() // a start in flight has stopped its recorder
+	select {
+	case <-locked:
+	case <-t.C:
+	}
+	m.smu.Lock()
+	done = m.recDone
+	m.smu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-t.C:
+		}
+	}
+}
+
+const shutdownWait = 35 * time.Second
+
+// checkTcpdump refuses to record without an executable tcpdump.
+func (m *Manager) checkTcpdump() error {
+	fi, err := os.Stat(m.TcpdumpBin)
+	if m.TcpdumpBin == "" || err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+		return ErrEvidenceUnavailable
+	}
+	return nil
 }
 
 // execTeardown removes the exec namespace; callable with or without smu held.
@@ -401,6 +582,11 @@ func (m *Manager) now() time.Time {
 
 // checkUp refuses a profile whose scope or engagement window forbids connecting.
 func (m *Manager) checkUp(p *profile.Profile) error {
+	if p.Evidence.Enabled {
+		if err := m.checkTcpdump(); err != nil {
+			return err
+		}
+	}
 	if p.Killswitch.RequireScope && len(p.Scope.CIDRs) == 0 {
 		return ErrScopeRequired
 	}
@@ -444,8 +630,9 @@ func upDetail(verb string, p *profile.Profile, info Info, eps []Endpoint) string
 	return d
 }
 
-// afterArm starts the per-tunnel route-leak monitor and the optional egress recording.
+// afterArm starts the per-tunnel route-leak monitor, the optional egress recording and the evidence recorder.
 func (m *Manager) afterArm(s *session) {
+	go m.startEvidence(s) // async: Start is slow and must not run under mu
 	ctx, cancel := context.WithCancel(s.ctx)
 	go func() { // bound to the tunnel: a reconnection starts its own
 		select {

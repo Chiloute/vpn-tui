@@ -16,7 +16,7 @@
     "ipv4": { "type": "string", "pattern": "^((25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])$" },
     "timestamp": { "type": "string", "format": "date-time", "maxLength": 40 },
     "state": { "enum": ["disarmed", "armed", "reconnecting", "locked"] },
-    "event_kind": { "enum": ["up", "down", "drop", "reconnect", "lock", "panic_off", "reconcile", "scope_learned", "peer_rejected", "error", "journal_rotated", "route_leak", "egress"] },
+    "event_kind": { "enum": ["up", "down", "drop", "reconnect", "lock", "panic_off", "reconcile", "scope_learned", "peer_rejected", "error", "journal_rotated", "route_leak", "egress", "evidence"] },
     "tags": { "type": "array", "maxItems": 8, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z0-9-]{1,16}$" } },
     "color": { "type": "string", "pattern": "^base0[0-9A-F]$", "description": "Base16 color name of the ilovetui theme." },
     "scope": {
@@ -217,7 +217,7 @@
     "result_status": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["state", "profile", "killswitch", "lhost", "scope", "since", "reconnect", "interface", "rx_bytes", "tx_bytes"],
+      "required": ["state", "profile", "killswitch", "lhost", "scope", "since", "reconnect", "interface", "rx_bytes", "tx_bytes", "evidence"],
       "properties": {
         "state": { "$ref": "#/$defs/state" },
         "profile": { "oneOf": [{ "$ref": "#/$defs/profile_id" }, { "type": "null" }] },
@@ -245,7 +245,17 @@
         },
         "interface": { "type": ["string", "null"], "maxLength": 15 },
         "rx_bytes": { "type": "integer", "minimum": 0 },
-        "tx_bytes": { "type": "integer", "minimum": 0 }
+        "tx_bytes": { "type": "integer", "minimum": 0 },
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["recording", "dir", "last_error"],
+          "properties": {
+            "recording": { "type": "boolean" },
+            "dir": { "type": ["string", "null"], "maxLength": 4096 },
+            "last_error": { "type": ["string", "null"], "maxLength": 1024 }
+          }
+        }
       }
     },
 

@@ -188,3 +188,41 @@ func TestValidateEgressURL(t *testing.T) {
 		}
 	}
 }
+
+func TestPurgeEvidence(t *testing.T) {
+	o := testOpts(t)
+	store := &profile.Store{Root: o.stateDir}
+	if err := store.Init(); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(o.stateDir, "evidence")
+	purgeEvidence(store, root, time.Now()) // no profile, no root: nothing happens
+	if _, err := store.Import(profile.TypeOpenVPN, "corp", "corp", "client\ndev tun\nremote 192.0.2.1 1194\n"); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "corp", "20200101T000000Z")
+	os.MkdirAll(dir, 0o750)
+	old := time.Now().AddDate(0, 0, -40) // default retention: pcap 30 days, flows 365
+	for _, n := range []string{"scope-1.pcap.age", "flows-1.jsonl.age"} {
+		p := filepath.Join(dir, n)
+		os.WriteFile(p, []byte("x"), 0o640)
+		os.Chtimes(p, old, old)
+	}
+	purgeEvidence(store, root, time.Now())
+	if _, err := os.Stat(filepath.Join(dir, "scope-1.pcap.age")); err == nil {
+		t.Error("old pcap kept")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "flows-1.jsonl.age")); err != nil {
+		t.Errorf("flows within retention removed: %v", err)
+	}
+	// a profile deleted from the store falls back to the default retention
+	gone := filepath.Join(root, "deleted", "20200101T000000Z")
+	os.MkdirAll(gone, 0o750)
+	p := filepath.Join(gone, "scope-1.pcap.age")
+	os.WriteFile(p, []byte("x"), 0o640)
+	os.Chtimes(p, old, old)
+	purgeEvidence(store, root, time.Now())
+	if _, err := os.Stat(p); err == nil {
+		t.Error("evidence of a deleted profile kept")
+	}
+}

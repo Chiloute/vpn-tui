@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Chiloute/vpn-tui/daemon/internal/evidence"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
 	"github.com/Chiloute/vpn-tui/daemon/internal/state"
 )
@@ -143,3 +144,10 @@ func TestBuildErrors(t *testing.T) {
 }
 
 func netip4(s string) netip.Addr { return netip.MustParseAddr(s) }
+
+// evidence duplicates these names (it cannot import nft): they must never drift.
+func TestEvidenceConstantsMatch(t *testing.T) {
+	if evidence.NftTable != TableName || evidence.CounterScope != CounterBlockedScope || evidence.CounterForbidden != CounterBlockedForbidden {
+		t.Fatal("evidence constants differ from nft's")
+	}
+}

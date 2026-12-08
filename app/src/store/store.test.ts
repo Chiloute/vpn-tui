@@ -7,7 +7,7 @@ const WG_PRIV = "A".repeat(43) + "=";
 const WG_PSK = "B".repeat(43) + "=";
 const status = (o: Partial<Status> = {}): Status => ({
   state: "disarmed", profile: null, killswitch: false, lhost: null, lhost6: null, route_leaks: [], engagement: null, scope: [], since: null,
-  reconnect: { attempt: 0, max: 10 }, interface: null, rx_bytes: 0, tx_bytes: 0, ...o,
+  reconnect: { attempt: 0, max: 10 }, interface: null, rx_bytes: 0, tx_bytes: 0, evidence: { recording: false, dir: null, last_error: null }, ...o,
 });
 const profile = (id: string, o: any = {}) => ({
   id, name: id, type: "openvpn", tags: [], color: "#fff", scope: { cidrs: [], exclude: [], learned: [], forbidden: [] },

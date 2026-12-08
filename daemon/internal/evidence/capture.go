@@ -216,7 +216,9 @@ func (cp *Capture) launch(kind string) (<-chan error, error) {
 	}
 	cmd := exec.Command(cp.c.Bin, cp.args[kind]...)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Pdeathsig: tcpdump must not outlive the daemon. It fires when the OS thread that forked it dies, not the
+	// process; Go keeps unlocked threads alive, and RecoverOrphans seals whatever a hard kill leaves.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGTERM}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		return nil, err

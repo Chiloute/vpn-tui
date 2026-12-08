@@ -28,7 +28,7 @@ beforeEach(async () => {
         subConn = c;
         c.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true } }) + "\n");
       } else {
-        const r = { state: "armed", profile: "thm", killswitch: true, lhost: "10.8.0.2", scope: [], since: null, reconnect: { attempt: 0, max: 5 }, interface: "tun0", rx_bytes: 0, tx_bytes: 0 };
+        const r = { state: "armed", profile: "thm", killswitch: true, lhost: "10.8.0.2", scope: [], since: null, reconnect: { attempt: 0, max: 5 }, interface: "tun0", rx_bytes: 0, tx_bytes: 0, evidence: { recording: false, dir: null, last_error: null } };
         c.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: r }) + "\n");
       }
     });

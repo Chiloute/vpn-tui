@@ -12,6 +12,7 @@ export type Status = {
   interface: string | null;
   rx_bytes: number;
   tx_bytes: number;
+  evidence?: { recording: boolean; dir: string | null; last_error: string | null }; // optional in TS only (fixtures); the daemon always sends it
 };
 export type Profile = {
   id: string;

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Chiloute/vpn-tui/daemon/internal/events"
+	"github.com/Chiloute/vpn-tui/daemon/internal/evidence"
 	"github.com/Chiloute/vpn-tui/daemon/internal/health"
 	"github.com/Chiloute/vpn-tui/daemon/internal/netinfo"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
@@ -651,5 +652,269 @@ func TestPanicOffDuringSlowUp(t *testing.T) {
 	case <-r.d.last().dead:
 	default:
 		t.Fatal("late tunnel not shut down")
+	}
+}
+
+// --- evidence recording ---
+
+type fakeRec struct{ f *fakeEv }
+
+func (r *fakeRec) Stop() {
+	if g := r.f.stopGate; g != nil {
+		<-g
+	}
+	r.f.mu.Lock()
+	r.f.active--
+	r.f.stops++
+	r.f.mu.Unlock()
+}
+func (r *fakeRec) Status() evidence.Status { return evidence.Status{Recording: true, Dir: "/ev/a/s1"} }
+
+type fakeEv struct {
+	mu                  sync.Mutex
+	starts, stops       int
+	active, maxActive   int
+	err                 error
+	entered             chan struct{} // signalled when Start is blocked on startGate
+	startGate, stopGate chan struct{} // when set, Start / Stop block until closed
+	cfgs                []evidence.RecorderConfig
+}
+
+func (f *fakeEv) Start(_ context.Context, c evidence.RecorderConfig) (Recorder, error) {
+	if f.startGate != nil {
+		f.entered <- struct{}{}
+		<-f.startGate
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cfgs = append(f.cfgs, c)
+	if f.err != nil {
+		return nil, f.err
+	}
+	f.starts++
+	f.active++
+	f.maxActive = max(f.maxActive, f.active)
+	return &fakeRec{f}, nil
+}
+
+func (f *fakeEv) get() (starts, stops, active, maxActive int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.starts, f.stops, f.active, f.maxActive
+}
+
+func evRig(t *testing.T) (*rig, *fakeEv) {
+	r := newRig(t, 5)
+	f := &fakeEv{}
+	bin := filepath.Join(t.TempDir(), "tcpdump")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.m.Evidence, r.m.TcpdumpBin, r.m.EvidenceRoot = f, bin, "/ev"
+	return r, f
+}
+
+func evProf(id string) *profile.Profile {
+	p := prof(id, true)
+	p.Evidence = profile.DefaultEvidence()
+	p.Evidence.Enabled = true
+	p.Scope.CIDRs, p.Scope.Exclude = []string{"10.0.0.0/8"}, []string{"10.1.0.0/16"}
+	return p
+}
+
+func TestEvidenceStartStopOnTransitions(t *testing.T) {
+	r, f := evRig(t)
+	r.up(t, evProf("a"))
+	wait(t, func() bool { s, _, a, _ := f.get(); return s == 1 && a == 1 && r.m.Status().Evidence.Recording })
+	c := f.cfgs[0]
+	if c.Profile != "a" || c.Iface != "tun-a" || c.Root != "/ev" || c.LHOST4.String() != "10.0.0.2" ||
+		len(c.Scope) != 1 || len(c.Exclude) != 1 || c.Settings.RotateMB != 100 || c.TcpdumpBin != r.m.TcpdumpBin {
+		t.Fatalf("%+v", c)
+	}
+	if st := r.m.Status().Evidence; !st.Recording || st.Dir != "/ev/a/s1" {
+		t.Fatalf("%+v", st)
+	}
+	// drop -> locked: recorder stopped; reconnection -> a new one, never two at once
+	close(r.d.last().dead)
+	wait(t, func() bool { s, _, _, _ := f.get(); return s == 2 && r.m.Status().State == Armed })
+	if s, st, a, mx := f.get(); s != 2 || st != 1 || a != 1 || mx != 1 {
+		t.Fatal(s, st, a, mx)
+	}
+	// switch to b: a stopped, b started
+	r.up(t, evProf("b"))
+	wait(t, func() bool { s, st, a, _ := f.get(); return s == 3 && st == 2 && a == 1 })
+	if _, _, _, mx := f.get(); mx != 1 {
+		t.Fatal(mx)
+	}
+	if err := r.m.Down(); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, func() bool { _, st, a, _ := f.get(); return st == 3 && a == 0 })
+	if st := r.m.Status().Evidence; st.Recording {
+		t.Fatalf("%+v", st)
+	}
+	// panic-off
+	r.up(t, evProf("a"))
+	wait(t, func() bool { s, _, a, _ := f.get(); return s == 4 && a == 1 })
+	if err := r.m.PanicOff(); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, func() bool { _, st, a, _ := f.get(); return st == 4 && a == 0 })
+}
+
+func TestEvidenceLockedOnDropNoReconnect(t *testing.T) {
+	r, f := evRig(t)
+	r.m.Reconnect.MaxAttempts = 0
+	r.up(t, evProf("a"))
+	wait(t, func() bool { _, _, a, _ := f.get(); return a == 1 })
+	close(r.d.last().dead)
+	wait(t, func() bool { _, st, a, _ := f.get(); return st == 1 && a == 0 })
+}
+
+func TestEvidenceReconcileResumed(t *testing.T) {
+	r, f := evRig(t)
+	writeAtomic(r.m.StatePath, Persisted{Profile: "a", State: Armed, Iface: "tun-a"})
+	got, err := r.m.Reconcile(context.Background(), fakeKernel{ifaces: map[string]bool{"tun-a": true}},
+		func(id string) (*profile.Profile, error) { return evProf(id), nil })
+	if got != "resumed" || err != nil {
+		t.Fatal(got, err)
+	}
+	wait(t, func() bool { s, _, a, _ := f.get(); return s == 1 && a == 1 })
+}
+
+func TestEvidenceRefusedWithoutTcpdump(t *testing.T) {
+	for _, bin := range []string{"", filepath.Join(t.TempDir(), "missing"), t.TempDir()} {
+		r, f := evRig(t)
+		r.m.TcpdumpBin = bin
+		err := r.m.Up(context.Background(), evProf("a"), Secrets{})
+		if !errors.Is(err, ErrEvidenceUnavailable) {
+			t.Fatalf("%q: %v", bin, err)
+		}
+		if len(r.l.get()) != 0 || r.d.ups.Load() != 0 || len(f.cfgs) != 0 {
+			t.Fatal("effects before refusal", r.l.get())
+		}
+	}
+	// not executable
+	r, _ := evRig(t)
+	os.Chmod(r.m.TcpdumpBin, 0o644)
+	if err := r.m.Up(context.Background(), evProf("a"), Secrets{}); !errors.Is(err, ErrEvidenceUnavailable) {
+		t.Fatal(err)
+	}
+	// a profile without evidence does not need tcpdump
+	r.m.TcpdumpBin = ""
+	r.up(t, prof("a", true))
+}
+
+func TestEvidenceStartFailureKeepsTunnelArmed(t *testing.T) {
+	r, f := evRig(t)
+	f.err = errors.New("quota reached")
+	r.up(t, evProf("a"))
+	wait(t, func() bool { return r.m.Status().Evidence.LastError != "" })
+	st := r.m.Status()
+	if st.State != Armed || st.Evidence.Recording || st.Evidence.LastError != "evidence: quota reached" {
+		t.Fatalf("%+v", st)
+	}
+	var found bool
+	for len(r.ch) > 0 {
+		if e := <-r.ch; e.Kind == "error" && e.Detail == "evidence: quota reached" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no error event")
+	}
+	if err := r.m.Down(); err != nil {
+		t.Fatal(err)
+	}
+	if r.m.Status().Evidence.LastError != "" {
+		t.Fatal("stale last_error")
+	}
+}
+
+func TestEvidenceCallbacksEmit(t *testing.T) {
+	r, f := evRig(t)
+	r.up(t, evProf("a"))
+	wait(t, func() bool { s, _, _, _ := f.get(); return s == 1 })
+	for len(r.ch) > 0 {
+		<-r.ch
+	}
+	c := f.cfgs[0]
+	c.OnEvent("evidence", "file=x")
+	c.OnError("disk full")
+	c.OnError("evidence: already prefixed")
+	var got []string
+	for len(r.ch) > 0 {
+		e := <-r.ch
+		got = append(got, e.Kind+":"+e.Detail)
+	}
+	eq(t, got, []string{"evidence:file=x", "error:evidence: disk full", "error:evidence: already prefixed"})
+}
+
+// within returns when fn is done, failing if it blocks: Down/PanicOff must never wait for the recorder.
+func within(t *testing.T, what string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { fn(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s blocked", what)
+	}
+}
+
+func TestEvidenceSlowStartDoesNotBlockStateMachine(t *testing.T) {
+	for _, panic := range []bool{false, true} {
+		r, f := evRig(t)
+		f.startGate, f.entered = make(chan struct{}), make(chan struct{}, 1)
+		within(t, "up", func() { r.up(t, evProf("a")) })
+		<-f.entered // Start is in flight
+		if r.m.Status().State != Armed {
+			t.Fatal("not armed")
+		}
+		within(t, "down", func() {
+			if panic {
+				r.m.PanicOff()
+			} else {
+				r.m.Down()
+			}
+		})
+		close(f.startGate) // Start returns after the session ended: the recorder must be stopped, not kept
+		wait(t, func() bool { s, st, a, _ := f.get(); return s == 1 && st == 1 && a == 0 })
+		if r.m.Status().Evidence.Recording {
+			t.Fatal("recording after down")
+		}
+	}
+}
+
+func TestEvidenceSlowStopDoesNotBlockStateMachine(t *testing.T) {
+	r, f := evRig(t)
+	f.stopGate = make(chan struct{})
+	r.up(t, evProf("a"))
+	wait(t, func() bool { _, _, a, _ := f.get(); return a == 1 })
+	within(t, "down", func() { r.m.Down() })
+	r.up(t, evProf("b")) // the next recorder waits for the slow stop, off the locks
+	within(t, "panic-off", func() { r.m.PanicOff() })
+	if s, _, _, _ := f.get(); s > 1 {
+		t.Fatal("second recorder started before the first one stopped", s, f.cfgs[len(f.cfgs)-1].Profile, len(f.cfgs))
+	}
+	close(f.stopGate)
+	wait(t, func() bool { s, st, a, mx := f.get(); return s >= 1 && st == s && a == 0 && mx == 1 }) // b may never start (panic-off first)
+}
+
+func TestEvidenceShutdown(t *testing.T) {
+	r, f := evRig(t)
+	r.up(t, evProf("a"))
+	wait(t, func() bool { _, _, a, _ := f.get(); return a == 1 })
+	r.m.Shutdown()
+	if _, st, a, _ := f.get(); st != 1 || a != 0 {
+		t.Fatal(st, a)
+	}
+	for _, c := range r.l.get() {
+		if c == "Disarm()" {
+			t.Fatal("Shutdown disarmed")
+		}
+	}
+	if st := r.m.Status(); st.State != Armed {
+		t.Fatalf("%+v", st)
 	}
 }

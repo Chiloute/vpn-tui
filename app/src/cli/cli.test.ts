@@ -43,6 +43,7 @@ const status = (state: string, extra = {}) => ({
   interface: state === "armed" ? "tun0" : null,
   rx_bytes: 0,
   tx_bytes: 0,
+  evidence: { recording: false, dir: null, last_error: null },
   ...extra,
 });
 const ok = (result: unknown) => (req: any) => ({ jsonrpc: "2.0", id: req.id, result });

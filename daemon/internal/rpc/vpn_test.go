@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,7 +114,7 @@ func TestVPNMethods(t *testing.T) {
 		validate(t, m, "result_status")
 		return m["result"].(map[string]any)
 	}
-	if r := status(); r["state"] != "disarmed" || r["profile"] != nil || r["lhost"] != nil {
+	if r := status(); r["state"] != "disarmed" || r["profile"] != nil || r["lhost"] != nil || !reflect.DeepEqual(r["evidence"], map[string]any{"recording": false, "dir": nil, "last_error": nil}) {
 		t.Fatalf("%v", r)
 	}
 	diag := func() map[string]any {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -34,7 +35,9 @@ func (s *Server) vpnMethod(method string, raw json.RawMessage) (res any, e *rpcE
 	switch method {
 	case "status":
 		if s.Mgr == nil {
-			return disarmedStatus, nil, true
+			d := maps.Clone(disarmedStatus) // disarmedStatus lives in server.go
+			d["evidence"] = map[string]any{"recording": false, "dir": nil, "last_error": nil}
+			return d, nil, true
 		}
 		return s.status(), nil, true
 	case "diagnostics":
@@ -221,11 +224,19 @@ func (s *Server) status() map[string]any {
 	if st.Iface != "" {
 		iface = st.Iface
 	}
+	var evDir, evErr any
+	if st.Evidence.Dir != "" {
+		evDir = st.Evidence.Dir
+	}
+	if st.Evidence.LastError != "" {
+		evErr = trunc(st.Evidence.LastError)
+	}
+	ev := map[string]any{"recording": st.Evidence.Recording, "dir": evDir, "last_error": evErr}
 	return map[string]any{
 		"state": st.State, "profile": profileID, "killswitch": st.Killswitch, "lhost": lhost, "lhost6": lhost6,
 		"route_leaks": nn(st.RouteLeaks), "engagement": engagement,
 		"scope": scope, "since": since, "reconnect": map[string]int{"attempt": st.Attempt, "max": st.Max},
-		"interface": iface, "rx_bytes": st.Rx, "tx_bytes": st.Tx,
+		"interface": iface, "rx_bytes": st.Rx, "tx_bytes": st.Tx, "evidence": ev,
 	}
 }
 

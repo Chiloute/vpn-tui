@@ -61,11 +61,11 @@ type Status struct {
 	LastError string
 }
 
-// Names duplicated from package nft (which imports this package).
+// Names duplicated from package nft (which imports this package); nft's tests check they match.
 const (
-	nftTable           = "vpn_tui"
-	counterScope       = "ev_blocked_scope"
-	counterForbidden   = "ev_blocked_forbidden"
+	NftTable           = "vpn_tui"
+	CounterScope       = "ev_blocked_scope"
+	CounterForbidden   = "ev_blocked_forbidden"
 	kindFlows          = "flows"
 	sessionTimeFormat  = "20060102T150405Z"
 	flowFileTimeFormat = "20060102T150405"
@@ -258,7 +258,7 @@ func Start(ctx context.Context, cfg RecorderConfig) (*Recorder, error) {
 	if bf == nil {
 		bf = BlockedCounters
 	}
-	bo := BlockedOpts{Family: nftables.TableFamilyINet, Table: nftTable, Counters: []string{counterScope, counterForbidden}, Writer: r.writeLine}
+	bo := BlockedOpts{Family: nftables.TableFamilyINet, Table: NftTable, Counters: []string{CounterScope, CounterForbidden}, Writer: r.writeLine}
 	r.stopWait.Add(1)
 	go func() { defer r.stopWait.Done(); bf(rctx, bo) }()
 
