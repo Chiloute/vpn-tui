@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -53,13 +54,17 @@ func main() {
 	restoreLock := flag.Bool("restore-lock", false, "oneshot at boot: re-apply the kill switch lock if the armed marker exists, then exit")
 	resolvectl := flag.String("resolvectl", "", "resolvectl binary (default: looked up in PATH; none found: profile DNS disabled)")
 	resolvconf := flag.String("resolvconf", "", "resolvconf binary (default: looked up in PATH; fallback when resolvectl is unusable)")
-	egressURL := flag.String("egress-url", "", "URL answering the caller's public IP (<= 64 bytes), fetched through the tunnel when a profile records egress; empty: disabled")
+	egressURL := flag.String("egress-url", "", "URL answering the caller's public IP (<= 64 bytes), fetched through the tunnel when a profile records egress; host must be an IP literal; empty: disabled")
 	verifyJ := flag.Bool("verify-journal", false, "check the events journal hash chain (uses --cache-dir); exit 1 at the first altered line")
 	ver := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 	if *ver {
 		fmt.Println(version)
 		return
+	}
+	if err := validateEgressURL(*egressURL); err != nil {
+		slog.Error("vpn-tuid", "err", err)
+		os.Exit(1)
 	}
 	if *marker == "" {
 		*marker = filepath.Join(*stateDir, "armed.json")
@@ -223,6 +228,25 @@ func bindToDevice(iface string) func(network, address string, c syscall.RawConn)
 		}
 		return serr
 	}
+}
+
+// validateEgressURL accepts an empty URL (disabled) or an http(s) URL whose host is an IP literal: a name
+// would be resolved outside the tunnel.
+func validateEgressURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("--egress-url: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return errors.New("--egress-url: scheme must be http or https")
+	}
+	if _, err := netip.ParseAddr(u.Hostname()); err != nil {
+		return errors.New("--egress-url: host must be an IP literal (a name would be resolved outside the tunnel)")
+	}
+	return nil
 }
 
 // egressFetch returns a Manager.Egress: GET url through the socket bound by bind(iface), 5 s, at most

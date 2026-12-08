@@ -97,7 +97,7 @@ in {
     egressUrl = mkOption {
       type = types.str;
       default = "";
-      description = "URL answering the public IP (at most 64 bytes), fetched through the tunnel for profiles that record egress. Empty: disabled.";
+      description = "URL answering the public IP (at most 64 bytes), fetched through the tunnel for profiles that record egress; host must be an IP literal (a name would be resolved outside the tunnel). Empty: disabled.";
     };
     journalMaxAge = mkOption {
       type = duration;

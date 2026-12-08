@@ -175,3 +175,16 @@ func TestEgressFetch(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateEgressURL(t *testing.T) {
+	for _, u := range []string{"", "https://1.1.1.1/ip", "https://[2606:4700::1]/", "http://203.0.113.7:8080/"} {
+		if err := validateEgressURL(u); err != nil {
+			t.Errorf("%q rejected: %v", u, err)
+		}
+	}
+	for _, u := range []string{"https://ifconfig.me/ip", "http://localhost/", "ftp://1.1.1.1/", "https://[::1"} {
+		if err := validateEgressURL(u); err == nil {
+			t.Errorf("%q accepted", u)
+		}
+	}
+}
