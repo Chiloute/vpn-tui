@@ -22,6 +22,7 @@ Imported VPN profiles with their state. Entry point of the TUI.
 | `q` | quit (global) |
 | `!` | panic-off (global) |
 | `L` | logs (global) |
+| `t` | connection (global) |
 | `c` | copy LHOST (global) |
 | `C` | copy scope (nmap -iL) (global) |
 | `Y` | copy export LHOST= (global) |
@@ -47,6 +48,7 @@ Profile detail: routes, DNS, learned scope and connection state.
 | `q` | quit (global) |
 | `!` | panic-off (global) |
 | `L` | logs (global) |
+| `t` | connection (global) |
 | `c` | copy LHOST (global) |
 | `C` | copy scope (nmap -iL) (global) |
 | `Y` | copy export LHOST= (global) |
@@ -69,11 +71,35 @@ Daemon event log: connections, reconnections, kill switch.
 | `q` | quit (global) |
 | `!` | panic-off (global) |
 | `L` | logs (global) |
+| `t` | connection (global) |
 | `c` | copy LHOST (global) |
 | `C` | copy scope (nmap -iL) (global) |
 | `Y` | copy export LHOST= (global) |
 
 - Browse recent events.
+
+## Connection
+
+Live diagnostics of the tunnel: interface, endpoint, handshake, traffic, routes, route leaks, applied DNS and the nft rules in force. Refreshed every 5 s.
+
+| Key | Action |
+| --- | --- |
+| `↑ ↓ j k` | navigate |
+| `PgUp PgDn` | page |
+| `Esc` | back |
+| `?` | help (global) |
+| `q` | quit (global) |
+| `!` | panic-off (global) |
+| `L` | logs (global) |
+| `t` | connection (global) |
+| `c` | copy LHOST (global) |
+| `C` | copy scope (nmap -iL) (global) |
+| `Y` | copy export LHOST= (global) |
+
+- Scroll the nft rules.
+
+> Warning: Route leaks (routes bypassing the tunnel) are shown in red.
+> Warning: DNS "not applied" means the profile asks for DNS servers but none is in force.
 
 ## Import
 
@@ -90,6 +116,7 @@ Import a profile file (.ovpn or WireGuard) in three steps: path, preview, confir
 | `q` | quit (global) |
 | `!` | panic-off (global) |
 | `L` | logs (global) |
+| `t` | connection (global) |
 | `c` | copy LHOST (global) |
 | `C` | copy scope (nmap -iL) (global) |
 | `Y` | copy export LHOST= (global) |
@@ -115,6 +142,7 @@ Form to create an OpenVPN or WireGuard profile (n), or to edit the selected prof
 | `q` | quit (global) |
 | `!` | panic-off (global) |
 | `L` | logs (global) |
+| `t` | connection (global) |
 | `c` | copy LHOST (global) |
 | `C` | copy scope (nmap -iL) (global) |
 | `Y` | copy export LHOST= (global) |
@@ -139,6 +167,7 @@ Keys of the current view and how the kill switch works.
 | `q` | quit (global) |
 | `!` | panic-off (global) |
 | `L` | logs (global) |
+| `t` | connection (global) |
 | `c` | copy LHOST (global) |
 | `C` | copy scope (nmap -iL) (global) |
 | `Y` | copy export LHOST= (global) |
@@ -157,6 +186,7 @@ Confirmation dialog before a destructive action (delete, scope). Panic-off requi
 | `q` | quit (global) |
 | `!` | panic-off (global) |
 | `L` | logs (global) |
+| `t` | connection (global) |
 | `c` | copy LHOST (global) |
 | `C` | copy scope (nmap -iL) (global) |
 | `Y` | copy export LHOST= (global) |

@@ -312,3 +312,30 @@ test("toggle: OTP required -> returns otp without error, retry sends secrets.otp
   expect(await h.store.toggle("a", "123456")).toBeUndefined();
   expect(h.calls.filter((c) => c.method === "up")[1]!.params).toEqual({ id: "a", secrets: { username: "u", password: "p", otp: "123456" } });
 });
+
+test("diagnostics: calls the method, errors go to lastError; rateHistory from refreshes", async () => {
+  const d = { state: "armed", interface: "wg0", rules: "table", routes: [], route_leaks: [], dns: { backend: null, servers: [], domains: [] }, handshake_age_s: 3 };
+  let t = 0, rx = 0, fail = false;
+  const h = harness({ handlers: { diagnostics: () => { if (fail) throw new RpcError(-32000, "boom"); return d; }, status: () => status({ rx_bytes: rx }) } });
+  expect(await h.store.diagnostics()).toEqual(d as any);
+  expect(methods(h)).toContain("diagnostics");
+  fail = true;
+  expect(await h.store.diagnostics()).toBeUndefined();
+  expect(h.store.getState().lastError).toContain("boom");
+  void t;
+  await h.store.refresh(); await Bun.sleep(5); rx = 1000; await h.store.refresh();
+  expect(h.store.rateHistory().length).toBe(1);
+});
+
+test("diagnostics: identical consecutive failures set lastError once; history cleared when disarmed", async () => {
+  let st = status({ state: "armed", profile: "a", rx_bytes: 0 });
+  const h = harness({ handlers: { diagnostics: () => { throw new RpcError(-32000, "boom"); }, status: () => st } });
+  let n = 0;
+  h.store.onChange((s) => { if (s.lastError) n++; });
+  await h.store.diagnostics(); await h.store.diagnostics();
+  expect(n).toBe(1);
+  await h.store.refresh(); await Bun.sleep(5); st = { ...st, rx_bytes: 1000 }; await h.store.refresh(); await Bun.sleep(5); st = { ...st, rx_bytes: 2000 }; await h.store.refresh();
+  expect(h.store.rateHistory().length).toBe(2);
+  st = status(); await h.store.refresh();
+  expect(h.store.rateHistory().length).toBe(0);
+});

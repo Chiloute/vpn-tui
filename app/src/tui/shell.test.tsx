@@ -303,3 +303,44 @@ test("OTP: modal after an OTP-required answer, retry with the code, Esc cancels"
   expect(frame()).not.toContain("One-time code");
   expect(s.toggle).toHaveBeenCalledTimes(3);
 });
+
+const diag = (o: object = {}) => ({
+  state: "armed" as const, interface: "wg0", rules: "table inet vpn_tui {\n  chain out {}\n}", routes: ["10.0.0.0/8"], route_leaks: ["192.168.9.0/24"],
+  dns: { backend: "resolved", servers: ["10.0.0.53"], domains: ["corp.lan"] }, handshake_age_s: 12, ...o,
+});
+
+test("conn view: leak in red, rules, DNS, refresh on event, Esc back", async () => {
+  const s = fakeStore({ status: status(), profiles: [prof("a", { remote: "vpn.example:51820" })] });
+  s.diagnostics.mockImplementation(async () => diag());
+  await mount(s);
+  await press("t");
+  expect(currentView()).toBe("conn");
+  const f = frame();
+  expect(f).toContain("wg0");
+  expect(f).toContain("vpn.example:51820");
+  expect(f).toContain("12s ago");
+  expect(f).toContain("192.168.9.0/24");
+  expect(f).toContain("table inet vpn_tui");
+  expect(f).toContain("resolved");
+  expect(f).toContain("10.0.0.53");
+  const fg = t!.captureSpans().lines.flatMap((l) => l.spans).find((x) => x.text.includes("192.168.9.0/24"))!.fg.toInts().slice(0, 3);
+  expect(fg).toEqual(ints(theme.error));
+  const n = s.diagnostics.mock.calls.length;
+  s.set({ events: [{ time: "2026-01-01T10:00:00Z", profile: "a", state: "armed", kind: "up", detail: "" }] });
+  await frames();
+  expect(s.diagnostics.mock.calls.length).toBeGreaterThan(n);
+  await press("escape");
+  expect(currentView()).toBe("profiles");
+});
+
+test("conn view: disarmed and DNS not applied", async () => {
+  const s = fakeStore({ status: status({ state: "disarmed", profile: null }), profiles: [prof("a")] });
+  await mount(s);
+  await press("t");
+  expect(frame()).toContain("No active tunnel");
+  s.diagnostics.mockImplementation(async () => diag({ route_leaks: [], dns: { backend: null, servers: [], domains: [] } }));
+  s.set({ status: status() });
+  await frames();
+  expect(frame()).toContain("not applied");
+  expect(frame()).toContain("Route leaks: none");
+});

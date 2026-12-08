@@ -5,7 +5,7 @@ import type { ResolvedCommand, ViewId } from "../help";
 /** Store surface used by the TUI (allows a fake store in tests). */
 export type StoreLike = Pick<
   Store,
-  "getState" | "onChange" | "start" | "stop" | "toggle" | "down" | "panicOff" | "deleteProfile" | "acceptScope" | "lhost" | "banner" | "previewImport" | "importProfile" | "createProfile" | "updateProfile"
+  "getState" | "onChange" | "start" | "stop" | "toggle" | "down" | "panicOff" | "deleteProfile" | "acceptScope" | "lhost" | "banner" | "previewImport" | "importProfile" | "createProfile" | "updateProfile" | "diagnostics" | "rateHistory"
 >;
 
 export type TuiCtx = {

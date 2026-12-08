@@ -7,6 +7,7 @@ import type { RpcEvent } from "../rpc/client";
 import type { Profile, State } from "../store";
 import { Confirm, FilterPrompt, Header, OtpPrompt, ViewPane, selectedId, setFormMode, setSelectedId } from "./common";
 import { useTui } from "./ctx";
+import { ConnView } from "./conn-view";
 import { EditView } from "./edit-view";
 import { ImportView } from "./import-view";
 import { bindCommands, dir, registerView, setCurrentView } from "./shell";
@@ -215,6 +216,7 @@ export function registerTuiViews(): void {
   registerView("profiles", wrap(() => <Profiles />));
   registerView("detail", wrap(() => <Detail />));
   registerView("logs", wrap(() => <Logs />));
+  registerView("conn", wrap(() => <ConnView />));
   registerView("import", wrap(() => <ImportView />));
   registerView("edit", wrap(() => <EditView />));
 }

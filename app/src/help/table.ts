@@ -63,6 +63,18 @@ export const views = {
       { name: "logs.back", desc: "back", defaultKey: "escape", shortHelp: true },
     ],
   },
+  conn: {
+    id: "conn",
+    title: "Connection",
+    role: "Live diagnostics of the tunnel: interface, endpoint, handshake, traffic, routes, route leaks, applied DNS and the nft rules in force. Refreshed every 5 s.",
+    actions: ["Scroll the nft rules."],
+    warnings: ["Route leaks (routes bypassing the tunnel) are shown in red.", "DNS \"not applied\" means the profile asks for DNS servers but none is in force."],
+    commands: [
+      nav("conn"),
+      { name: "conn.page", desc: "page", defaultKey: "pageup,pagedown" },
+      { name: "conn.back", desc: "back", defaultKey: "escape", shortHelp: true },
+    ],
+  },
   import: {
     id: "import",
     title: "Import",
@@ -136,6 +148,7 @@ export const globalCommands: Cmd[] = [
   { name: "global.quit", desc: "quit", defaultKey: "q", shortHelp: true },
   { name: "global.panic", desc: "panic-off", defaultKey: "!" },
   { name: "global.logs", desc: "logs", defaultKey: "shift+l" },
+  { name: "global.conn", desc: "connection", defaultKey: "t" },
   { name: "global.copyLhost", desc: "copy LHOST", defaultKey: "c" },
   { name: "global.copyScope", desc: "copy scope (nmap -iL)", defaultKey: "shift+c" },
   { name: "global.copyExport", desc: "copy export LHOST=", defaultKey: "shift+y" },

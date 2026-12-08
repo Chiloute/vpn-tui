@@ -133,6 +133,7 @@ function Body() {
     "global.quit": () => renderer.destroy(),
     "global.panic": () => setPanicOpen(true),
     "global.logs": () => setCurrentView("logs"),
+    "global.conn": () => setCurrentView("conn"),
     "global.copyLhost": () => copy(store.lhost(), (ip) => ip, "LHOST", "No LHOST to copy"),
     "global.copyScope": () => {
       const cidrs = state().profiles.find((p) => p.id === state().status?.profile)?.scope.cidrs;
@@ -142,7 +143,8 @@ function Body() {
   }, root);
   onMount(() => root()?.focus());
 
-  createEffect(on(() => state().lastError, (e) => e && notify(e, { kind: "error", duration: 6000 }), { defer: true }));
+  const lastErr = createMemo(() => state().lastError); // memo: unrelated set() calls must not re-toast
+  createEffect(on(lastErr, (e) => e && notify(e, { kind: "error", duration: 6000 }), { defer: true }));
   const startedAt = Date.now();
   const seen = new WeakSet<RpcEvent>();
   createEffect(() => {

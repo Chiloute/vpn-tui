@@ -27,6 +27,17 @@ const defaultDeps: Deps = {
   readFile: (p) => readFileSync(p, "utf8"),
 };
 
+export type Diagnostics = {
+  state: Status["state"];
+  interface: string | null;
+  rules: string | null;
+  routes: string[];
+  route_leaks: string[];
+  dns: { backend: string | null; servers: string[]; domains: string[] };
+  handshake_age_s: number | null;
+};
+const HIST = 60;
+
 export type PendingScope = { profile: string; cidrs: string[]; added: string[]; existing: string[] };
 export type State = {
   status: Status | null;
@@ -73,6 +84,7 @@ export function createStore(overrides: Partial<Deps> = {}) {
     state = { ...state, ...p };
     for (const l of [...listeners]) l(state);
   };
+  let hist: { rx: number; tx: number }[] = [];
   let samples: { prev: Sample | null; cur: Sample | null } = { prev: null, cur: null };
 
   const redact = (m: string, secrets: string[]) => secrets.reduce((a, s) => a.split(s).join("***"), m);
@@ -89,6 +101,12 @@ export function createStore(overrides: Partial<Deps> = {}) {
       const { profiles } = (await d.call("list", undefined, sock)) as unknown as { profiles: Profile[] };
       if (my !== refreshSeq) return; // a newer refresh is in flight: do not overwrite fresh state with this snapshot
       samples = { prev: samples.cur, cur: { rx: s.rx_bytes, tx: s.tx_bytes, at: now() } };
+      if (s.state === "disarmed" || s.profile !== state.status?.profile) hist = [];
+      const { prev, cur } = samples;
+      if (prev && cur!.at > prev.at) {
+        const dt = (cur!.at - prev.at) / 1000;
+        hist = [...hist, { rx: Math.max(0, (cur!.rx - prev.rx) / dt), tx: Math.max(0, (cur!.tx - prev.tx) / dt) }].slice(-HIST);
+      }
       d.writeLhost(s.lhost, () => {});
       set({ status: s, profiles, daemonReachable: true });
     } catch (e) {
@@ -270,6 +288,16 @@ export function createStore(overrides: Partial<Deps> = {}) {
         await refresh();
       }),
     lhost: () => state.status?.lhost ?? null,
+    /** Last ~60 rx/tx rates (bytes/s), one per refresh. */
+    rateHistory: () => hist,
+    async diagnostics(): Promise<Diagnostics | undefined> {
+      try {
+        return (await d.call("diagnostics", undefined, sock)) as unknown as Diagnostics;
+      } catch (e) {
+        const m = describe(e);
+        if (state.lastError !== m) set({ lastError: m });
+      }
+    },
     banner: (): Banner => bannerModel(state.status, state.profiles, state.busy, { prev: samples.prev, now: now() }),
   };
 }
