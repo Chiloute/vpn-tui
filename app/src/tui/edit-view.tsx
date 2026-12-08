@@ -7,6 +7,7 @@ import type { Profile } from "../store";
 import { Confirm, formMode, Header, selectedId, setSelectedId } from "./common";
 import { useTui } from "./ctx";
 import { activateField, createFormNav, Form, type Field, type Values } from "./form";
+import { normCidrs } from "../lib/cidr";
 import { bindCommands, setCurrentView } from "./shell";
 import { buildForm, checkEdit, type Errors } from "./validate";
 
@@ -97,7 +98,7 @@ function CreateForm() {
   );
 }
 
-type Ks = { enabled: boolean; allow_internet: boolean; block_ipv6: boolean };
+type Ks = { enabled: boolean; allow_internet: boolean; block_ipv6: boolean; require_scope?: boolean; nat?: boolean };
 // The daemon returns an object; the TS type in store/banner.ts declares a boolean.
 const ksOf = (p: Profile): Ks => {
   const k = p.killswitch as unknown;
@@ -105,39 +106,77 @@ const ksOf = (p: Profile): Ks => {
 };
 const flag = (b: boolean) => (b ? "1" : "0");
 
+const hostsText = (h: Record<string, string> = {}) => Object.entries(h).map(([n, ip]) => `${n} ${ip}`).join("\n");
+/** Only the changed keys: the daemon merges partial sub-objects. */
+const changed = (cur: Record<string, unknown>, old: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(cur).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(old[k])));
+
+/** Diff lines (+ added, - removed) of the scope lists, with normalisations and warnings. */
+export function scopeDiff(label: string, old: string[], cur: string[]): string[] {
+  return [...cur.filter((c) => !old.includes(c)).map((c) => `${label} + ${c}`), ...old.filter((c) => !cur.includes(c)).map((c) => `${label} - ${c}`)];
+}
+
 function EditForm() {
   const { store, state } = useTui();
   const p = state().profiles.find((x) => x.id === selectedId());
   if (!p) return <><Header title="Edit" /><text fg={theme.muted}>Profile not found.</text></>;
   const ks = ksOf(p);
+  const eng = p.engagement ?? { not_before: "", not_after: "", record_egress: false };
   const [values, setValues] = createStore<Values>({
     name: p.name, tags: p.tags.join(", "), color: p.color,
     cidrs: p.scope.cidrs.join("\n"), exclude: p.scope.exclude.join("\n"),
     ks_enabled: flag(ks.enabled), ks_allow: flag(ks.allow_internet), ks_ipv6: flag(ks.block_ipv6),
     dns: p.dns.servers.join(", "), force: flag(p.dns.force),
+    forbidden: (p.scope.forbidden ?? []).join("\n"), require_scope: flag(!!ks.require_scope), nat: flag(!!ks.nat),
+    not_before: eng.not_before, not_after: eng.not_after, record_egress: flag(eng.record_egress),
+    domains: (p.dns.domains ?? []).join(", "), hosts: hostsText(p.hosts),
   });
   const [errors, setErrors] = createSignal<Errors>({});
   const [daemonErr, setDaemonErr] = createSignal<string[]>([]);
+  const [pending, setPending] = createSignal<{ patch: Record<string, unknown>; lines: string[] } | null>(null);
   const list = (a: string[]) => (a.length ? a.join(", ") : "none");
   const manual = p.scope.cidrs.filter((c) => !p.scope.learned.includes(c));
+  const norm = (k: string) => normCidrs(values[k] ?? "");
+  const cidrField = (id: string, label: string, rows: number): Field[] => [
+    { kind: "area", id, label, rows },
+    { kind: "note", text: () => `normalised: ${norm(id).notes.join(", ")}`, when: () => norm(id).notes.length > 0 },
+    { kind: "note", text: () => norm(id).warnings.map((w) => `warning: ${w}`).join("; "), color: theme.warning, when: () => norm(id).warnings.length > 0 },
+  ];
   const fields: Field[] = [
     { kind: "note", text: () => `Type ${p.type} and configuration cannot be changed: re-import the file to change them.` },
     { kind: "text", id: "name", label: "Name" },
     { kind: "text", id: "tags", label: "Tags", placeholder: "comma-separated" },
     { kind: "color", id: "color", label: "Color" },
-    { kind: "area", id: "cidrs", label: "Scope cidrs", rows: 3 },
+    ...cidrField("cidrs", "Scope cidrs", 3),
     { kind: "note", text: () => `manual: ${list(manual)} | learned: ${list(p.scope.learned)}` },
-    { kind: "area", id: "exclude", label: "Scope exclude", rows: 2 },
+    ...cidrField("exclude", "Scope exclude", 2),
     { kind: "toggle", id: "ks_enabled", label: "Kill switch" },
     { kind: "note", text: () => "Kill switch disabled: the scope will not be protected.", color: theme.warning, when: () => values.ks_enabled !== "1" },
     { kind: "toggle", id: "ks_allow", label: "allow_internet" },
     { kind: "toggle", id: "ks_ipv6", label: "block_ipv6" },
     { kind: "text", id: "dns", label: "DNS servers", placeholder: "comma-separated" },
     { kind: "toggle", id: "force", label: "DNS force" },
+    ...cidrField("forbidden", "Forbidden", 2),
+    { kind: "toggle", id: "require_scope", label: "Require scope" },
+    { kind: "toggle", id: "nat", label: "NAT" },
+    { kind: "text", id: "not_before", label: "Not before", placeholder: "2026-01-31T09:00:00Z or empty" },
+    { kind: "text", id: "not_after", label: "Not after", placeholder: "2026-02-14T18:00:00Z or empty" },
+    { kind: "toggle", id: "record_egress", label: "Record egress" },
+    { kind: "text", id: "domains", label: "DNS domains", placeholder: "comma-separated" },
+    { kind: "area", id: "hosts", label: "Hosts", rows: 3 },
     { kind: "button", id: "go", label: "Save" },
   ];
   const set = (id: string, v: string) => { setValues(id, v); if (errors()[id]) setErrors({ ...errors(), [id]: "" }); };
-  async function submit() {
+  async function send(patch: Record<string, unknown>) {
+    if (Object.keys(patch).length) {
+      await store.updateProfile(p!.id, patch);
+      const err = store.getState().lastError;
+      if (err) return setDaemonErr(split(err));
+      notify(`Profile ${p!.id} updated`, { kind: "success" });
+    }
+    setCurrentView("detail");
+  }
+  function submit() {
     if (store.getState().busy) return;
     setDaemonErr([]);
     const c = checkEdit({ ...values });
@@ -148,26 +187,32 @@ function EditForm() {
     if (values.name!.trim() !== p!.name) patch.name = values.name!.trim();
     if (!same(c.tags, p!.tags)) patch.tags = c.tags;
     if (values.color !== p!.color) patch.color = values.color;
-    if (!same(c.cidrs, p!.scope.cidrs) || !same(c.exclude, p!.scope.exclude)) patch.scope = { cidrs: c.cidrs, exclude: c.exclude, learned: p!.scope.learned };
-    if (values.ks_enabled !== flag(ks.enabled) || values.ks_allow !== flag(ks.allow_internet) || values.ks_ipv6 !== flag(ks.block_ipv6)) {
-      patch.killswitch = { enabled: values.ks_enabled === "1", allow_internet: values.ks_allow === "1", block_ipv6: values.ks_ipv6 === "1" };
-    }
-    if (!same(c.servers, p!.dns.servers) || values.force !== flag(p!.dns.force)) patch.dns = { servers: c.servers, force: values.force === "1" };
-    if (Object.keys(patch).length) {
-      await store.updateProfile(p!.id, patch);
-      const err = store.getState().lastError;
-      if (err) return setDaemonErr(split(err));
-      notify(`Profile ${p!.id} updated`, { kind: "success" });
-    }
-    setCurrentView("detail");
+    const sub = (key: string, cur: Record<string, unknown>, old: Record<string, unknown>) => {
+      const d = changed(cur, old);
+      if (Object.keys(d).length) patch[key] = d;
+    };
+    const oldForbidden = p!.scope.forbidden ?? [];
+    sub("scope", { cidrs: c.cidrs, exclude: c.exclude, forbidden: c.forbidden }, { cidrs: p!.scope.cidrs, exclude: p!.scope.exclude, forbidden: oldForbidden });
+    sub("killswitch",
+      { enabled: values.ks_enabled === "1", allow_internet: values.ks_allow === "1", block_ipv6: values.ks_ipv6 === "1", require_scope: values.require_scope === "1", nat: values.nat === "1" },
+      { enabled: ks.enabled, allow_internet: ks.allow_internet, block_ipv6: ks.block_ipv6, require_scope: !!ks.require_scope, nat: !!ks.nat });
+    sub("dns", { servers: c.servers, force: values.force === "1", domains: c.domains }, { servers: p!.dns.servers, force: p!.dns.force, domains: p!.dns.domains ?? [] });
+    sub("engagement", { not_before: c.notBefore, not_after: c.notAfter, record_egress: values.record_egress === "1" }, { ...eng });
+    if (JSON.stringify(Object.entries(c.hosts).sort()) !== JSON.stringify(Object.entries(p!.hosts ?? {}).sort())) patch.hosts = c.hosts;
+    const lines = [...scopeDiff("scope", p!.scope.cidrs, c.cidrs), ...scopeDiff("exclude", p!.scope.exclude, c.exclude), ...scopeDiff("forbidden", oldForbidden, c.forbidden)];
+    if (!lines.length) return void send(patch);
+    const extra = ["cidrs", "exclude", "forbidden"].flatMap((k) => [...norm(k).notes.map((n) => `normalised ${n}`), ...norm(k).warnings.map((w) => `warning: ${w}`)]);
+    setPending({ patch, lines: [...lines, ...extra] });
   }
-  const view = useFormView({ fields, values, set, submit: () => void submit(), leave: () => setCurrentView("detail") });
+  const view = useFormView({ fields, values, set, submit, leave: () => setCurrentView("detail") });
+  const shown = () => { const l = pending()?.lines ?? []; return l.length > 12 ? [...l.slice(0, 12), `… ${l.length - 12} more`] : l; };
   return (
     <>
       <Header title={`Edit: ${p.name}`} />
       <ErrorLines lines={daemonErr} />
       <Form fields={fields} nav={view.nav} values={values} set={set} errors={errors()} />
       {view.discard}
+      <Confirm open={!!pending()} message={`Scope changes:\n${shown().join("\n")}\nSave?`} onNo={() => setPending(null)} onYes={() => { const x = pending()!; setPending(null); void send(x.patch); }} />
     </>
   );
 }

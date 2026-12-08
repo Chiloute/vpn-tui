@@ -9,9 +9,11 @@ import { parse } from "yaml";
 import { dismiss, notifications } from "ilovetui/context";
 import { resolveBindings } from "../help";
 import type { Profile } from "../store";
+import { normCidrs } from "../lib/cidr";
 import { fakeStore } from "./fake-store";
 import { completePath, listEntries, pickEntry } from "./import-view";
 import { currentView, setCurrentView, Shell } from "./shell";
+import { checkEdit } from "./validate";
 import { registerTuiViews } from "./views";
 
 const keybinds = parse(readFileSync(new URL("../../config/default.yaml", import.meta.url), "utf8")).keybinds;
@@ -249,10 +251,13 @@ for (const size of sizes) {
     await tabs(4); // exclude, ks_enabled, allow_internet, block_ipv6
     await press("enter"); // bascule
     await press("ctrl+s");
+    expect(frame()).toContain("scope + 10.1.0.0/16");
+    expect(s.updateProfile).not.toHaveBeenCalled();
+    await press("y");
     expect(s.updateProfile).toHaveBeenCalledTimes(1);
     expect(s.updateProfile).toHaveBeenCalledWith("a", {
-      scope: { cidrs: ["10.1.0.0/16", "10.0.0.0/8"], exclude: [], learned: [] },
-      killswitch: { enabled: true, allow_internet: false, block_ipv6: true },
+      scope: { cidrs: ["10.1.0.0/16", "10.0.0.0/8"] },
+      killswitch: { block_ipv6: true },
     });
     expect(currentView()).toBe("detail");
   });
@@ -300,6 +305,96 @@ for (const size of sizes) {
     expect(frame()).toContain("xq");
   });
 }
+
+test("edit: every new field ends up in a minimal patch", async () => {
+  const s = fakeStore({ profiles: [prof()] });
+  await mount(s, sizes[0]!);
+  await press("e");
+  await tabs(10); await type("10.9.0.0/16"); // forbidden
+  await tabs(1); await press("enter"); // require_scope
+  await tabs(1); await press("enter"); // nat
+  await tabs(1); await type("2026-01-01T00:00:00Z");
+  await tabs(1); await type("2026-02-01T00:00:00Z");
+  await tabs(1); await press("enter"); // record_egress
+  await tabs(1); await type("corp.local");
+  await tabs(1); await type("dc.corp.local 10.0.0.5");
+  await press("ctrl+s");
+  expect(frame()).toContain("forbidden + 10.9.0.0/16");
+  await press("y");
+  expect(s.updateProfile).toHaveBeenCalledWith("a", {
+    scope: { forbidden: ["10.9.0.0/16"] },
+    killswitch: { require_scope: true, nat: true },
+    dns: { domains: ["corp.local"] },
+    engagement: { not_before: "2026-01-01T00:00:00Z", not_after: "2026-02-01T00:00:00Z", record_egress: true },
+    hosts: { "dc.corp.local": "10.0.0.5" },
+  });
+});
+
+test("edit: a name change sends only the name", async () => {
+  const s = fakeStore({ profiles: [prof()] });
+  await mount(s, sizes[0]!);
+  await press("e");
+  await type("x");
+  await press("ctrl+s");
+  expect(s.updateProfile).toHaveBeenCalledWith("a", { name: "Ax" });
+});
+
+test("edit: a scope change never touches forbidden, require_scope, nat, domains", async () => {
+  const s = fakeStore({ profiles: [prof({
+    scope: { cidrs: ["10.0.0.0/8"], exclude: [], learned: [], forbidden: ["10.0.9.0/24"] },
+    killswitch: { enabled: true, allow_internet: false, block_ipv6: false, require_scope: true, nat: true },
+    dns: { servers: ["1.1.1.1"], force: true, domains: ["corp.local"] },
+  })] });
+  await mount(s, sizes[0]!);
+  await press("e");
+  await tabs(3); await type("10.1.0.0/16, ");
+  await press("ctrl+s");
+  await press("y");
+  expect(s.updateProfile).toHaveBeenCalledWith("a", { scope: { cidrs: ["10.1.0.0/16", "10.0.0.0/8"] } });
+});
+
+test("edit: non canonical CIDR is normalised with a message, /0 warns, the diff is confirmed", async () => {
+  const s = fakeStore({ profiles: [prof()] });
+  await mount(s, sizes[0]!);
+  await press("e");
+  await tabs(3); await type("10.10.1.5/16 0.0.0.0/0, ");
+  const f = frame();
+  expect(f).toContain("10.10.1.5/16 -> 10.10.0.0/16");
+  expect(f).toContain("warning: 0.0.0.0/0 covers the whole internet");
+  await press("ctrl+s");
+  expect(frame()).toContain("scope + 10.10.0.0/16");
+  expect(frame()).toContain("scope + 0.0.0.0/0");
+  await press("n");
+  expect(s.updateProfile).not.toHaveBeenCalled();
+  await press("ctrl+s");
+  await press("y");
+  expect(s.updateProfile).toHaveBeenCalledWith("a", { scope: { cidrs: ["10.10.0.0/16", "0.0.0.0/0", "10.0.0.0/8"] } });
+});
+
+test("normCidrs: multi-line paste, separators, comments, warnings", () => {
+  const r = normCidrs("10.1.5.5/16, 10.2.0.0/16;10.3.0.0/16 # note, ignored\n# full comment\n8.0.0.0/7\n2000::/8\nzzz\n10.1.0.0/16");
+  expect(r.list).toEqual(["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16", "8.0.0.0/7", "2000::/8"]);
+  expect(r.bad).toEqual(["zzz"]);
+  expect(r.notes).toEqual(["10.1.5.5/16 -> 10.1.0.0/16"]);
+  expect(r.warnings).toEqual(["8.0.0.0/7 is a public range wider than /8", "2000::/8 is a public range wider than /16"]);
+  expect(normCidrs("10.0.0.0/8 192.168.0.0/16").warnings).toEqual([]);
+});
+
+test("checkEdit: dates and hosts validation", () => {
+  const ok = { name: "a" };
+  expect(checkEdit({ ...ok, not_before: "2026-01-01T00:00:00Z", not_after: "2026-01-02T00:00:00Z" }).errors).toEqual({});
+  for (const bad of ["2026-01-01t00:00:00z", "2026-01-01T10:00Z", "2026-02-30T00:00:00Z", "2026-01-01T24:00:00Z"]) expect(checkEdit({ ...ok, not_before: bad }).errors.not_before).toContain("RFC 3339");
+  expect(checkEdit({ ...ok, not_before: "2026-01-01T10:00:00+02:00" }).errors).toEqual({});
+  expect(checkEdit({ ...ok, hosts: "foo fe80::1%eth0" }).errors.hosts).toContain("name ip");
+  expect(checkEdit({ ...ok, not_before: "yesterday" }).errors.not_before).toContain("RFC 3339");
+  expect(checkEdit({ ...ok, not_before: "2026-02-01T00:00:00Z", not_after: "2026-01-01T00:00:00Z" }).errors.not_after).toContain("after");
+  expect(checkEdit({ ...ok, not_before: "2026-02-01T00:00:00Z", not_after: "2026-02-01T00:00:00Z" }).errors.not_after).toContain("after");
+  expect(checkEdit({ ...ok, not_after: "2026-02-01T00:00:00Z" }).errors).toEqual({});
+  expect(checkEdit({ ...ok, hosts: "dc.corp 10.0.0.5\n# c\nfoo ::1" }).hosts).toEqual({ "dc.corp": "10.0.0.5", foo: "::1" });
+  expect(checkEdit({ ...ok, hosts: "dc.corp" }).errors.hosts).toContain("name ip");
+  expect(checkEdit({ ...ok, hosts: "dc.corp 999.1.1.1" }).errors.hosts).toContain("name ip");
+  expect(checkEdit({ ...ok, domains: "Corp.Local, -bad" }).errors.domains).toContain("-bad");
+});
 
 test("banner: connecting to daemon… before the first refresh, then unreachable", async () => {
   const s = fakeStore({ daemonReachable: false });

@@ -1,6 +1,7 @@
 import { isIP } from "node:net";
 import type { OpenvpnForm, ProfileForm, WireguardForm } from "../store";
 import { ID, ID_RULE } from "../import";
+import { normCidrs } from "../lib/cidr";
 
 export type Errors = Record<string, string>;
 
@@ -74,8 +75,33 @@ export function buildForm(v: Record<string, string>): { errors: Errors; form?: P
   return { errors: e, form };
 }
 
-/** Validates the editable fields of an existing profile. */
-export function checkEdit(v: Record<string, string>): { errors: Errors; tags: string[]; cidrs: string[]; exclude: string[]; servers: string[] } {
+const DOMAIN = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
+const RFC3339 = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(Z|[+-](\d{2}):(\d{2}))$/;
+/** Mirrors Go time.Parse(time.RFC3339): uppercase T/Z, seconds required, no calendar rollover. */
+function date(s: string): boolean {
+  if (s === "") return true;
+  const m = s.length <= 40 ? RFC3339.exec(s) : null;
+  if (!m) return false;
+  const [y, mo, d, h, mi, se] = m.slice(1, 7).map(Number) as [number, number, number, number, number, number];
+  const t = new Date(Date.UTC(y, mo - 1, d));
+  if (t.getUTCFullYear() !== y || t.getUTCMonth() !== mo - 1 || t.getUTCDate() !== d) return false;
+  return h <= 23 && mi <= 59 && se <= 59 && (m[9] === undefined || (Number(m[9]) <= 23 && Number(m[10]) <= 59));
+}
+
+/** Hosts text: one "name ip" per line, `#` comments. */
+export function parseHosts(s: string): { hosts: Record<string, string>; bad: string[] } {
+  const hosts: Record<string, string> = {}, bad: string[] = [];
+  for (const l of s.split("\n")) {
+    const t = l.replace(/#.*/, "").trim().split(/\s+/).filter(Boolean);
+    if (!t.length) continue;
+    if (t.length !== 2 || !DOMAIN.test(t[0]!) || t[0]!.length > 253 || isIP(t[1]!) === 0 || t[1]!.includes("%")) bad.push(l.trim());
+    else hosts[t[0]!] = t[1]!;
+  }
+  return { hosts, bad };
+}
+
+/** Validates the editable fields of an existing profile. CIDR lists accept pasted text and come back canonical. */
+export function checkEdit(v: Record<string, string>) {
   const e: Errors = {};
   const name = (v.name ?? "").trim();
   if (!name) e.name = "required";
@@ -84,15 +110,25 @@ export function checkEdit(v: Record<string, string>): { errors: Errors; tags: st
   const tagErr = badItems(tags, (t) => TAG.test(t), "tag");
   if (tagErr) e.tags = `${tagErr} (a-z, 0-9, -, 16 max)`;
   else if (tags.length > 16 || new Set(tags).size !== tags.length) e.tags = "16 tags maximum, no duplicates";
-  const cidrs = lines(v.cidrs ?? "");
-  const exclude = lines(v.exclude ?? "");
-  const ce = badItems(cidrs, isCidr, "CIDR");
-  if (ce) e.cidrs = ce;
-  const xe = badItems(exclude, isCidr, "CIDR");
-  if (xe) e.exclude = xe;
+  const [cidrs, exclude, forbidden] = (["cidrs", "exclude", "forbidden"] as const).map((k) => {
+    const r = normCidrs(v[k] ?? "");
+    if (r.bad.length) e[k] = `invalid CIDR: ${r.bad.join(", ")}`;
+    return r.list;
+  }) as [string[], string[], string[]];
   const servers = commaList(v.dns ?? "");
   const de = badItems(servers, (s) => isIP(s) > 0, "IP");
   if (de) e.dns = de;
   else if (servers.length > 8) e.dns = "8 servers maximum";
-  return { errors: e, tags, cidrs, exclude, servers };
+  const domains = commaList((v.domains ?? "").toLowerCase());
+  const dm = badItems(domains, (d) => d.length <= 253 && DOMAIN.test(d), "domain");
+  if (dm) e.domains = dm;
+  else if (domains.length > 8) e.domains = "8 domains maximum";
+  const nb = (v.not_before ?? "").trim(), na = (v.not_after ?? "").trim();
+  if (!date(nb)) e.not_before = "RFC 3339 expected (2026-01-31T09:00:00Z) or empty";
+  if (!date(na)) e.not_after = "RFC 3339 expected (2026-01-31T09:00:00Z) or empty";
+  if (!e.not_before && !e.not_after && nb && na && Date.parse(nb) >= Date.parse(na)) e.not_after = "must be after Not before";
+  const h = parseHosts(v.hosts ?? "");
+  if (h.bad.length) e.hosts = `expected "name ip" per line: ${h.bad.join(" | ")}`;
+  else if (Object.keys(h.hosts).length > 256) e.hosts = "256 hosts maximum";
+  return { errors: e, tags, cidrs, exclude, forbidden, servers, domains, notBefore: nb, notAfter: na, hosts: h.hosts };
 }
