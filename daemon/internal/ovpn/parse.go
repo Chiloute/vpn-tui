@@ -533,9 +533,12 @@ var blockLabels = map[string][]string{
 
 const staticLabel = "OpenVPN Static key V1"
 
+// ecParamsLabel is accepted only by Parse, in a key block, before its EC PRIVATE KEY.
+const ecParamsLabel = "EC PARAMETERS"
+
 var (
 	pemHeaderRE = regexp.MustCompile(`^(Proc-Type|DEK-Info): [A-Za-z0-9,\-]+$`)
-	b64RE       = regexp.MustCompile(`^[A-Za-z0-9+/=]{1,76}$`)
+	b64RE       = regexp.MustCompile(`^[A-Za-z0-9+/=]{1,128}$`)
 	hexRE       = regexp.MustCompile(`^[0-9a-fA-F]{1,64}$`)
 )
 
@@ -572,9 +575,11 @@ func ValidateInline(name, v string) (string, error) {
 // lines (dropped); then "-----BEGIN <label>-----" with an allowed label, optional
 // "Proc-Type:"/"DEK-Info:" headers (key blocks only), body lines (base64 up to 76
 // characters, or hex for static keys), "-----END <label>-----". Returns the kept lines.
+// Non-strict (Parse) only: base64 lines up to 128 characters, and an EC PARAMETERS object
+// before the EC PRIVATE KEY of a key block.
 func checkBlock(name string, lines []string, strict bool) ([]string, string) {
 	static := name == "tls-auth" || name == "tls-crypt"
-	label, n, body := "", 0, 0
+	label, n, body, params := "", 0, 0, false
 	var kept []string
 	for _, l := range lines {
 		for i := 0; i < len(l); i++ {
@@ -592,9 +597,14 @@ func checkBlock(name string, lines []string, strict bool) ([]string, string) {
 				return nil, "nested BEGIN"
 			}
 			label = strings.TrimSuffix(strings.TrimPrefix(l, "-----BEGIN "), "-----")
-			if !slices.Contains(blockLabels[name], label) {
+			ecParams := !strict && name == "key" && label == ecParamsLabel && n == 0
+			if !ecParams && !slices.Contains(blockLabels[name], label) {
 				return nil, "unexpected label"
 			}
+			if params && label != "EC PRIVATE KEY" {
+				return nil, "EC PARAMETERS must be followed by EC PRIVATE KEY"
+			}
+			params = false
 			body = 0
 		case strings.HasPrefix(l, "-----END ") && strings.HasSuffix(l, "-----"):
 			if label == "" || strings.TrimSuffix(strings.TrimPrefix(l, "-----END "), "-----") != label {
@@ -603,6 +613,7 @@ func checkBlock(name string, lines []string, strict bool) ([]string, string) {
 			if static && strict && body != 16 {
 				return nil, "static key: 16 lines expected"
 			}
+			params = label == ecParamsLabel
 			label = ""
 			n++
 		case label == "":
@@ -612,7 +623,7 @@ func checkBlock(name string, lines []string, strict bool) ([]string, string) {
 				return nil, "invalid static key line"
 			}
 		case pemHeaderRE.MatchString(l) && name == "key" && body == 0:
-		case b64RE.MatchString(l):
+		case b64RE.MatchString(l) && (!strict || len(l) <= 76):
 			body++
 		default:
 			return nil, "invalid character in PEM"
@@ -620,6 +631,9 @@ func checkBlock(name string, lines []string, strict bool) ([]string, string) {
 	}
 	if label != "" {
 		return nil, "unterminated PEM"
+	}
+	if params {
+		return nil, "EC PARAMETERS must be followed by EC PRIVATE KEY"
 	}
 	if n == 0 {
 		return nil, "no PEM"

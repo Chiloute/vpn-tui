@@ -491,3 +491,35 @@ func TestInlineInjectionRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestECParamsAndLongLines(t *testing.T) {
+	const params = "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n"
+	const ecKey = "-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n"
+	if _, err := Parse([]byte(base + "<key>\n" + params + ecKey + "</key>\n")); err != nil {
+		t.Fatalf("EC PARAMETERS rejected by Parse: %v", err)
+	}
+	if _, err := ValidateInline("key", params+ecKey); err == nil {
+		t.Fatal("EC PARAMETERS accepted by ValidateInline")
+	}
+	for name, in := range map[string]string{
+		"params alone":    params,
+		"params then RSA": params + "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n",
+		"key then params": ecKey + params,
+	} {
+		if _, err := Parse([]byte(base + "<key>\n" + in + "</key>\n")); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	long := func(n int) string {
+		return "-----BEGIN PRIVATE KEY-----\n" + strings.Repeat("A", n) + "\n-----END PRIVATE KEY-----\n"
+	}
+	if _, err := Parse([]byte(base + "<key>\n" + long(100) + "</key>\n")); err != nil {
+		t.Fatalf("100-char line rejected by Parse: %v", err)
+	}
+	if _, err := ValidateInline("key", long(100)); err == nil {
+		t.Fatal("100-char line accepted by ValidateInline")
+	}
+	if _, err := Parse([]byte(base + "<key>\n" + long(129) + "</key>\n")); err == nil {
+		t.Fatal("129-char line accepted by Parse")
+	}
+}
