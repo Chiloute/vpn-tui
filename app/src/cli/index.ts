@@ -1,6 +1,5 @@
 import { parseArgs } from "node:util";
 import { readFileSync } from "node:fs";
-import { isIPv4, isIPv6 } from "node:net";
 import { basename } from "node:path";
 import { call, RpcError, subscribe, TransportError, type SubscribeOpts, type RpcEvent } from "../rpc/client";
 import { detectType, extractSecrets, slugify } from "../import";
@@ -8,6 +7,7 @@ import { deleteSecrets, loadSecrets, storeSecrets } from "../keyring";
 import { writeLhost } from "../lhost";
 import { notifyCmd } from "../notify";
 import { version } from "../version";
+import { cidrTokens, fmtCidr, parseCidr, scopeWarning, type Cidr } from "../lib/cidr";
 
 const USAGE = `Usage: vpn-tui status [--json | --format TEMPLATE | --waybar] [--watch]
         vpn-tui env   (export LHOST/LHOST6/VPN_IFACE/VPN_PROFILE for eval)
@@ -429,54 +429,6 @@ async function upCmd(id: string, otp: string | undefined, io: IO, socket?: strin
 
 // ---- profile management: scope / forbid / hosts / edit / rm ----
 
-type Cidr = { v: 4 | 6; a: bigint; len: number };
-
-function parseAddr(s: string): { v: 4 | 6; a: bigint } | null {
-  if (isIPv4(s)) return { v: 4, a: s.split(".").reduce((x, o) => (x << 8n) | BigInt(o), 0n) };
-  if (!isIPv6(s) || s.includes(".") || s.includes("%")) return null; // shortcut: no IPv4-mapped notation
-  const [h, t] = s.split("::");
-  const g = (x: string | undefined) => (x ? x.split(":") : []);
-  const parts = s.includes("::") ? [...g(h), ...Array(8 - g(h).length - g(t).length).fill("0"), ...g(t)] : g(s);
-  return { v: 6, a: parts.reduce((x, p) => (x << 16n) | BigInt("0x" + p), 0n) };
-}
-
-function parseCidr(s: string): Cidr | null {
-  const [ip, l, ...x] = s.split("/");
-  const p = parseAddr(ip!);
-  if (!p || x.length || (l !== undefined && !/^\d{1,3}$/.test(l))) return null;
-  const bits = p.v === 4 ? 32 : 128;
-  const len = l === undefined ? bits : Number(l);
-  if (len > bits) return null;
-  return { v: p.v, len, a: (p.a >> BigInt(bits - len)) << BigInt(bits - len) };
-}
-
-function fmtCidr(c: Cidr): string {
-  if (c.v === 4) return `${[24n, 16n, 8n, 0n].map((n) => (c.a >> n) & 255n).join(".")}/${c.len}`;
-  const g = Array.from({ length: 8 }, (_, i) => ((c.a >> BigInt(112 - 16 * i)) & 0xffffn).toString(16));
-  let best = [0, 0], i = 0; // longest zero run (>= 2) is compressed
-  while (i < 8) {
-    let j = i;
-    while (j < 8 && g[j] === "0") j++;
-    if (j - i > best[1]! - best[0]!) best = [i, j];
-    i = Math.max(j, i + 1);
-  }
-  const txt = best[1]! - best[0]! >= 2 ? `${g.slice(0, best[0]).join(":")}::${g.slice(best[1]).join(":")}` : g.join(":");
-  return `${txt}/${c.len}`;
-}
-
-const PRIVATE = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "fc00::/7", "::1/128", "fe80::/10"].map((x) => parseCidr(x)!);
-const within = (c: Cidr, p: Cidr) => c.v === p.v && c.len >= p.len && (c.a >> BigInt((c.v === 4 ? 32 : 128) - p.len)) === (p.a >> BigInt((c.v === 4 ? 32 : 128) - p.len));
-
-function scopeWarning(c: Cidr, txt: string): string | null {
-  if (c.len === 0) return `warning: ${txt} covers the whole internet`;
-  if (PRIVATE.some((p) => within(c, p))) return null;
-  if (c.len < (c.v === 4 ? 8 : 16)) return `warning: ${txt} is a public range wider than /${c.v === 4 ? 8 : 16}`;
-  return null;
-}
-
-const tokens = (text: string) =>
-  text.split("\n").flatMap((l) => l.replace(/#.*/, "").split(/[,;\s]+/)).filter(Boolean);
-
 async function readStdin(): Promise<string> {
   return new Response(Bun.stdin.stream()).text();
 }
@@ -512,10 +464,10 @@ async function listCmd(cmd: "scope" | "forbid", rest: string[], file: string | u
     io.err(`${cmd}: expected add|rm|set <id> <cidr...> [-f FILE|-]\n${USAGE}`);
     return 1;
   }
-  let raw = args.flatMap((a) => tokens(a));
+  let raw = args.flatMap((a) => cidrTokens(a));
   if (file !== undefined) {
     try {
-      raw = raw.concat(tokens(file === "-" ? await (io.stdin ?? readStdin)() : readFileSync(file, "utf8")));
+      raw = raw.concat(cidrTokens(file === "-" ? await (io.stdin ?? readStdin)() : readFileSync(file, "utf8")));
     } catch (e) {
       io.err(`${cmd}: cannot read ${file}: ${(e as Error).message}`);
       return 1;
@@ -536,7 +488,7 @@ async function listCmd(cmd: "scope" | "forbid", rest: string[], file: string | u
     if (n !== t) io.err(`normalised ${t} -> ${n}`);
     if (op !== "rm") {
       const w = scopeWarning(c, n);
-      if (w) io.err(w);
+      if (w) io.err(`warning: ${w}`);
     }
     if (!input.includes(n)) input.push(n);
   }
