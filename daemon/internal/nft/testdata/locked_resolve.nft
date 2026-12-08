@@ -1,0 +1,14 @@
+table inet vpn_tui {
+	chain output {
+		type filter hook output priority filter - 10; policy accept;
+		oifname "lo" accept
+		ip daddr 203.0.113.7 udp dport 51820 accept
+		meta skuid 0 udp dport 53 accept
+		meta skuid 0 tcp dport 53 accept
+		drop
+	}
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		drop
+	}
+}

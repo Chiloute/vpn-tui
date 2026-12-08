@@ -75,10 +75,13 @@ func TestApplyMatchesRender(t *testing.T) {
 	for name, c := range goldenCases() {
 		t.Run(name, func(t *testing.T) {
 			var err error
-			if c.m == Armed {
+			switch c.m {
+			case Armed:
 				err = fw.Arm(c.s)
-			} else {
+			case Locked:
 				err = fw.Lock(c.s)
+			default:
+				err = fw.LockResolve(c.s)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -112,6 +115,7 @@ func dummy(t *testing.T, name, addr string) {
 		t.Skipf("dummy: %v", err)
 	}
 	l, _ := netlink.LinkByName(name)
+	t.Cleanup(func() { netlink.LinkDel(l) })
 	a, _ := netlink.ParseAddr(addr)
 	if err := netlink.AddrAdd(l, a); err != nil {
 		t.Fatal(err)
@@ -199,5 +203,73 @@ func TestBehaviorIPv6DNS(t *testing.T) {
 	}
 	if err := send("[fd00::5]:53"); err == nil {
 		t.Error("IPv6 DNS not blocked with dns.force")
+	}
+}
+
+func TestBehaviorForbidden(t *testing.T) {
+	needNetns(t)
+	t.Cleanup(func() { DeleteTable() })
+	dummy(t, "tun0", "10.10.0.1/16")
+	s := spec(true, false, false, []string{"10.10.0.0/16"}, nil, state.Endpoint{IP: netip4("203.0.113.7"), Port: 51820, Proto: "udp"})
+	s.Iface = "tun0"
+	s.Profile.Scope.Forbidden = []string{"10.10.9.0/24"}
+	if err := New().Arm(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := udpSend("10.10.0.5"); err != nil {
+		t.Errorf("scope via tunnel blocked: %v", err)
+	}
+	if err := udpSend("10.10.9.5"); err == nil {
+		t.Error("forbidden host reachable through the tunnel")
+	}
+}
+
+func TestBehaviorLockedResolve(t *testing.T) {
+	needNetns(t)
+	t.Cleanup(func() { DeleteTable() })
+	dummy(t, "eth0", "198.51.100.1/24")
+	send := func() error {
+		c, err := net.Dial("udp", "198.51.100.9:53")
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		_, err = c.Write([]byte("x"))
+		return err
+	}
+	s := spec(true, false, false, v4, nil)
+	if err := New().LockResolve(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := send(); err != nil { // uid 0 inside the userns
+		t.Errorf("uid 0 DNS blocked: %v", err)
+	}
+	// Non-root case: sending from another uid needs setuid, which the one-uid
+	// userns of unshare -Urn forbids; the rule is covered by the golden/list test.
+	if err := New().Lock(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := send(); err == nil {
+		t.Error("DNS not blocked in plain Locked")
+	}
+}
+
+func TestNATChain(t *testing.T) {
+	needNetns(t)
+	t.Cleanup(func() { DeleteTable() })
+	s := spec(true, false, false, v4, nil)
+	s.Iface = "tun0"
+	if err := New().Arm(s); err != nil {
+		t.Fatal(err)
+	}
+	if got := nftRun(t, "list", "table", "inet", TableName); strings.Contains(got, "masquerade") {
+		t.Errorf("nat chain without killswitch.nat:\n%s", got)
+	}
+	s.Profile.Killswitch.NAT = true
+	if err := New().Arm(s); err != nil {
+		t.Fatal(err)
+	}
+	if got := nftRun(t, "list", "table", "inet", TableName); !strings.Contains(got, "type nat hook postrouting") || !strings.Contains(got, `oifname "tun0" masquerade`) {
+		t.Errorf("nat chain missing:\n%s", got)
 	}
 }

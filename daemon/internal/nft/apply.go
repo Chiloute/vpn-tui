@@ -18,9 +18,10 @@ var _ state.Firewall = (*Firewall)(nil)
 
 func New() *Firewall { return &Firewall{} }
 
-func (f *Firewall) Lock(s state.Spec) error { return f.apply(s, Locked) }
-func (f *Firewall) Arm(s state.Spec) error  { return f.apply(s, Armed) }
-func (f *Firewall) Disarm() error           { return DeleteTable() }
+func (f *Firewall) Lock(s state.Spec) error        { return f.apply(s, Locked) }
+func (f *Firewall) LockResolve(s state.Spec) error { return f.apply(s, LockedResolve) }
+func (f *Firewall) Arm(s state.Spec) error         { return f.apply(s, Armed) }
+func (f *Firewall) Disarm() error                  { return DeleteTable() }
 
 func (f *Firewall) apply(s state.Spec, m Mode) error {
 	rs, err := Build(s, m) // validate before touching the kernel
@@ -45,10 +46,17 @@ func (f *Firewall) apply(s state.Spec, m Mode) error {
 		name  string
 		hook  *nftables.ChainHook
 		rules []Rule
-	}{{"output", nftables.ChainHookOutput, rs.Output}, {"forward", nftables.ChainHookForward, rs.Forward}} {
+	}{{"output", nftables.ChainHookOutput, rs.Output}, {"forward", nftables.ChainHookForward, rs.Forward}, {"postrouting", nftables.ChainHookPostrouting, rs.Post}} {
+		typ, prio := nftables.ChainTypeFilter, nftables.ChainPriorityRef(-10)
+		if ch.name == "postrouting" {
+			if len(ch.rules) == 0 {
+				continue
+			}
+			typ, prio = nftables.ChainTypeNAT, nftables.ChainPriorityNATSource
+		}
 		chain := c.AddChain(&nftables.Chain{
-			Name: ch.name, Table: t, Type: nftables.ChainTypeFilter, Hooknum: ch.hook,
-			Priority: nftables.ChainPriorityRef(-10), Policy: &accept,
+			Name: ch.name, Table: t, Type: typ, Hooknum: ch.hook,
+			Priority: prio, Policy: &accept,
 		})
 		for _, r := range ch.rules {
 			exprs, err := r.exprs(c, t)
@@ -188,6 +196,9 @@ func (r Rule) exprs(c *nftables.Conn, t *nftables.Table) ([]expr.Any, error) {
 		e = append(e, nfproto(r.Host.Is6())...)
 		e = append(e, daddr(r.Host.Is6()), cmpEq(r.Host.AsSlice()))
 	}
+	if r.SkUID != nil {
+		e = append(e, &expr.Meta{Key: expr.MetaKeySKUID, Register: 1}, cmpEq(binary.NativeEndian.AppendUint32(nil, *r.SkUID)))
+	}
 	if len(r.Ports) > 0 {
 		proto := byte(unix.IPPROTO_UDP)
 		if r.Proto == "tcp" {
@@ -204,6 +215,9 @@ func (r Rule) exprs(c *nftables.Conn, t *nftables.Table) ([]expr.Any, error) {
 			}
 			e = append(e, l)
 		}
+	}
+	if r.Masq {
+		return append(e, &expr.Masq{}), nil
 	}
 	v := expr.VerdictAccept
 	if r.Drop {

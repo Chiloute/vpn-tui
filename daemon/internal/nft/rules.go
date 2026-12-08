@@ -20,6 +20,9 @@ type Mode int
 const (
 	Armed  Mode = iota // tunnel up: scope only reachable through the tunnel
 	Locked             // tunnel down/unknown: only lo and VPN endpoints
+	// LockedResolve is Locked plus DNS (udp/tcp 53) for uid 0 only, so the
+	// daemon can resolve a hostname to switch profile.
+	LockedResolve
 )
 
 // TableName is the only table this package ever touches.
@@ -33,12 +36,15 @@ type Rule struct {
 	Daddr    []netip.Prefix // ip/ip6 daddr { set } (single family)
 	NotDaddr []netip.Prefix // ip/ip6 daddr != { set } (same family as Daddr)
 	Host     netip.Addr     // ip/ip6 daddr <addr>
+	SkUID    *uint32        // meta skuid <uid> (output chain only)
 	Proto    string         // "udp" | "tcp"; requires Ports
 	Ports    []int          // <proto> dport <port | { ports }>
 	Drop     bool
+	Masq     bool // verdict masquerade (postrouting nat chain)
 }
 
-type Ruleset struct{ Output, Forward []Rule }
+// Post is the optional nat postrouting chain (empty: not emitted).
+type Ruleset struct{ Output, Forward, Post []Rule }
 
 var ifaceRe = regexp.MustCompile(`^[A-Za-z0-9_.@:-]{1,15}$`)
 
@@ -84,7 +90,7 @@ func Build(s state.Spec, m Mode) (Ruleset, error) {
 	if s.Profile == nil {
 		return Ruleset{}, errors.New("nft: missing profile")
 	}
-	if m != Armed && m != Locked {
+	if m < Armed || m > LockedResolve {
 		return Ruleset{}, errors.New("nft: unknown mode")
 	}
 	var eps []Rule
@@ -96,18 +102,49 @@ func Build(s state.Spec, m Mode) (Ruleset, error) {
 		eps = append(eps, accept(Rule{Host: ip, Proto: e.Proto, Ports: []int{e.Port}}))
 	}
 	lo := accept(Rule{Oif: "lo"})
+	sc := s.Profile.Scope
+	f4, f6, err := parsePrefixes("scope.forbidden", sc.Forbidden)
+	if err != nil {
+		return Ruleset{}, err
+	}
+	var forb []Rule // forbidden hosts, dropped even through the tunnel
+	if len(f4) > 0 {
+		forb = append(forb, drop(Rule{Daddr: f4}))
+	}
+	if len(f6) > 0 {
+		forb = append(forb, drop(Rule{Daddr: f6}))
+	}
+	// Choice: forbidden is evaluated before the endpoints, except for an endpoint
+	// whose IP lies inside forbidden: it is accepted first, otherwise the VPN
+	// could never connect (the operator's explicit endpoint wins).
+	var exempt []Rule
+	if len(forb) > 0 {
+		rest := eps[:0:0]
+		for i, e := range s.Endpoints {
+			if slices.ContainsFunc(append(slices.Clone(f4), f6...), func(p netip.Prefix) bool { return p.Contains(e.IP.Unmap()) }) {
+				exempt = append(exempt, eps[i])
+			} else {
+				rest = append(rest, eps[i])
+			}
+		}
+		eps = rest
+	}
+	head := slices.Concat([]Rule{lo}, exempt, forb)
 
-	if m == Locked {
-		return Ruleset{
-			Output:  append(append([]Rule{lo}, eps...), drop(Rule{})),
-			Forward: []Rule{drop(Rule{})},
-		}, nil
+	if m != Armed {
+		out := slices.Concat(head, eps)
+		if m == LockedResolve {
+			zero := uint32(0)
+			out = append(out, accept(Rule{SkUID: &zero, Proto: "udp", Ports: []int{53}}),
+				accept(Rule{SkUID: &zero, Proto: "tcp", Ports: []int{53}}))
+		}
+		return Ruleset{Output: append(out, drop(Rule{})), Forward: slices.Concat(forb, []Rule{drop(Rule{})})}, nil
 	}
 
 	if !ifaceRe.MatchString(s.Iface) {
 		return Ruleset{}, fmt.Errorf("nft: invalid interface %q (armed without tunnel forbidden)", s.Iface)
 	}
-	k, sc := s.Profile.Killswitch, s.Profile.Scope
+	k := s.Profile.Killswitch
 	s4, s6, err := parsePrefixes("scope.cidrs", sc.CIDRs)
 	if err != nil {
 		return Ruleset{}, err
@@ -125,9 +162,8 @@ func Build(s state.Spec, m Mode) (Ruleset, error) {
 	}
 	tun := accept(Rule{Oif: s.Iface})
 
-	out := append([]Rule{lo, tun}, eps...)
-	out = append(out, common...)
-	fwd := append([]Rule{tun}, common...)
+	out := slices.Concat(head, []Rule{tun}, eps, common)
+	fwd := slices.Concat(forb, []Rule{tun}, common)
 	if k.BlockIPv6 {
 		// IPv4 DNS already leaves outside the tunnel in this mode: dropping the
 		// IPv6 resolvers of resolv.conf only stalls resolvers (nmap rDNS hangs).
@@ -145,7 +181,11 @@ func Build(s state.Spec, m Mode) (Ruleset, error) {
 	if !k.AllowInternet {
 		out, fwd = append(out, drop(Rule{})), append(fwd, drop(Rule{}))
 	}
-	return Ruleset{Output: out, Forward: fwd}, nil
+	rs := Ruleset{Output: out, Forward: fwd}
+	if k.NAT {
+		rs.Post = []Rule{{Oif: s.Iface, Masq: true}}
+	}
+	return rs, nil
 }
 
 func ipTag(a netip.Addr) string {
@@ -180,6 +220,9 @@ func (r Rule) String() string {
 	if r.Host.IsValid() {
 		f = append(f, ipTag(r.Host)+" daddr "+r.Host.String())
 	}
+	if r.SkUID != nil {
+		f = append(f, "meta skuid "+strconv.FormatUint(uint64(*r.SkUID), 10))
+	}
 	if len(r.Ports) == 1 {
 		f = append(f, r.Proto+" dport "+strconv.Itoa(r.Ports[0]))
 	} else if len(r.Ports) > 1 {
@@ -189,7 +232,9 @@ func (r Rule) String() string {
 		}
 		f = append(f, r.Proto+" dport { "+strings.Join(p, ", ")+" }")
 	}
-	if r.Drop {
+	if r.Masq {
+		f = append(f, "masquerade")
+	} else if r.Drop {
 		f = append(f, "drop")
 	} else {
 		f = append(f, "accept")
@@ -204,8 +249,15 @@ func (r Ruleset) Render() string {
 	for _, c := range []struct {
 		name  string
 		rules []Rule
-	}{{"output", r.Output}, {"forward", r.Forward}} {
-		fmt.Fprintf(&b, "\tchain %s {\n\t\ttype filter hook %s priority filter - 10; policy accept;\n", c.name, c.name)
+	}{{"output", r.Output}, {"forward", r.Forward}, {"postrouting", r.Post}} {
+		if c.name == "postrouting" {
+			if len(c.rules) == 0 {
+				continue
+			}
+			b.WriteString("\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n")
+		} else {
+			fmt.Fprintf(&b, "\tchain %s {\n\t\ttype filter hook %s priority filter - 10; policy accept;\n", c.name, c.name)
+		}
 		for _, ru := range c.rules {
 			b.WriteString("\t\t" + ru.String() + "\n")
 		}

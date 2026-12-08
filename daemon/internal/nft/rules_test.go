@@ -49,6 +49,22 @@ func goldenCases() map[string]struct {
 		"armed_dual_excl": {spec(true, false, false, both, []string{"10.10.5.0/24", "fd00:10:1::/48"}, ep4), Armed},
 		"armed_endpoints": {spec(true, false, false, v4, nil, ep4, ep6, state.Endpoint{IP: ep4.IP, Port: 1194, Proto: "tcp"}, state.Endpoint{IP: ep6.IP, Port: 51820, Proto: "udp"}), Armed},
 	}
+	forb := func(m Mode, nat bool, ep ...state.Endpoint) c {
+		x := spec(true, false, false, v4, nil, ep...)
+		x.Profile.Scope.Forbidden = []string{"10.10.9.0/24", "fd00:bad::/32", "10.10.9.128/25"}
+		x.Profile.Killswitch.NAT = nat
+		return c{x, m}
+	}
+	out["armed_forbidden"] = forb(Armed, false, ep4)
+	out["armed_nat"] = c{func() state.Spec {
+		x := spec(true, false, false, v4, nil, ep4)
+		x.Profile.Killswitch.NAT = true
+		return x
+	}(), Armed}
+	// endpoint 10.10.9.9 lies inside forbidden: stays reachable (accepted first)
+	exEP := state.Endpoint{IP: netip.MustParseAddr("10.10.9.9"), Port: 1194, Proto: "udp"}
+	out["locked_forbidden"] = forb(Locked, false, ep4, exEP)
+	out["locked_resolve"] = c{spec(true, true, true, v4, nil, ep4), LockedResolve}
 	for i := range 8 {
 		a, v, d := i&1 != 0, i&2 != 0, i&4 != 0
 		out[fmt.Sprintf("armed_allow%t_v6%t_dns%t", a, v, d)] = c{spec(a, v, d, v4, nil, ep4), Armed}
@@ -83,11 +99,16 @@ func TestGolden(t *testing.T) {
 
 func TestBuildErrors(t *testing.T) {
 	bad := map[string]state.Spec{
-		"nil profile":  {Iface: "tun0"},
-		"empty iface":  func() state.Spec { s := spec(true, true, true, v4, nil); s.Iface = ""; return s }(),
-		"quote iface":  func() state.Spec { s := spec(true, true, true, v4, nil); s.Iface = `a" drop`; return s }(),
-		"bad cidr":     spec(true, true, true, []string{"nope"}, nil),
-		"bad exclude":  spec(true, true, true, v4, []string{"1.2.3.4/99"}),
+		"nil profile": {Iface: "tun0"},
+		"empty iface": func() state.Spec { s := spec(true, true, true, v4, nil); s.Iface = ""; return s }(),
+		"quote iface": func() state.Spec { s := spec(true, true, true, v4, nil); s.Iface = `a" drop`; return s }(),
+		"bad cidr":    spec(true, true, true, []string{"nope"}, nil),
+		"bad exclude": spec(true, true, true, v4, []string{"1.2.3.4/99"}),
+		"bad forbidden": func() state.Spec {
+			s := spec(true, true, true, v4, nil)
+			s.Profile.Scope.Forbidden = []string{"nope"}
+			return s
+		}(),
 		"bad endpoint": spec(true, true, true, v4, nil, state.Endpoint{Port: 1, Proto: "udp"}),
 		"bad port":     spec(true, true, true, v4, nil, state.Endpoint{IP: ep4.IP, Port: 0, Proto: "udp"}),
 		"bad proto":    spec(true, true, true, v4, nil, state.Endpoint{IP: ep4.IP, Port: 1, Proto: "icmp"}),
