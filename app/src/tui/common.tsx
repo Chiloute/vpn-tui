@@ -80,11 +80,11 @@ export function OtpPrompt(props: { open: boolean; title: string; onSubmit: (otp:
 }
 
 /** Live filter prompt: typing filters, Enter keeps the filter, Esc clears it. */
-export function FilterPrompt(props: { open: boolean; value: string; onInput: (s: string) => void; onClose: () => void; onClear: () => void }) {
+export function FilterPrompt(props: { open: boolean; title?: string; value: string; onInput: (s: string) => void; onClose: () => void; onClear: () => void }) {
   let input: Renderable | undefined;
   return (
     <Modal open={props.open} onDismiss={props.onClear} width={50} onOpen={() => queueMicrotask(() => setTimeout(() => input?.focus()))}>
-      <text>Filter (name, id, tags)</text>
+      <text>{props.title ?? "Filter (name, id, tags)"}</text>
       <input ref={(e: Renderable) => (input = e)} value={props.value} onInput={props.onInput} onSubmit={props.onClose} placeholder="text" />
     </Modal>
   );

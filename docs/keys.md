@@ -66,6 +66,12 @@ Daemon event log: connections, reconnections, kill switch.
 | --- | --- |
 | `↑ ↓ j k` | navigate |
 | `PgUp PgDn` | page |
+| `f` | filter type |
+| `p` | filter profile |
+| `/` | search |
+| `g` | top |
+| `G` | bottom |
+| `E` | export JSONL |
 | `Esc` | back |
 | `?` | help (global) |
 | `q` | quit (global) |
@@ -77,6 +83,7 @@ Daemon event log: connections, reconnections, kill switch.
 | `Y` | copy export LHOST= (global) |
 
 - Browse recent events.
+- Filter by type (all, connection, alerts, scope), by profile, or search text; export the filtered events as JSONL.
 
 ## Connection
 

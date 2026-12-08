@@ -1,7 +1,10 @@
 import "ilovetui/solid";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { testRender } from "@opentui/solid";
-import { readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import * as os from "node:os";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parse } from "yaml";
 import { theme } from "ilovetui";
 import { dismiss, notifications } from "ilovetui/context";
@@ -10,7 +13,7 @@ import { bannerModel, type Profile, type Status } from "../store";
 import { currentView, setCurrentView } from "./shell";
 import { Shell } from "./shell";
 import { fakeStore, emptyBanner } from "./fake-store";
-import { registerTuiViews } from "./views";
+import { BOLD_KINDS, eventColor, exportEvents, registerTuiViews } from "./views";
 
 const keybinds = parse(readFileSync(new URL("../../config/default.yaml", import.meta.url), "utf8")).keybinds;
 const bindings = resolveBindings({ keybinds });
@@ -343,4 +346,111 @@ test("conn view: disarmed and DNS not applied", async () => {
   await frames();
   expect(frame()).toContain("not applied");
   expect(frame()).toContain("Route leaks: none");
+});
+
+test("logs: filters, search, g/G and JSONL export", async () => {
+  const ev = (kind: string, profile: string, detail = `d-${kind}`) => ({ time: "2026-01-01T10:00:00Z", profile, state: "armed", kind, detail });
+  const events = [ev("up", "a"), ev("drop", "a"), ev("scope_learned", "b"), ev("route_leak", "b", "needle"), ev("egress", "a")];
+  await mount(fakeStore({ profiles: [prof("a")], events }));
+  t!.mockInput.pressKey("l", { shift: true }); await frames();
+  expect(frame()).toContain("d-egress");
+  await press("f"); // connection
+  expect(frame()).toContain("d-up");
+  expect(frame()).not.toContain("d-drop");
+  await press("f"); // alerts
+  expect(frame()).toContain("d-drop");
+  expect(frame()).not.toContain("d-up");
+  await press("f"); // scope
+  expect(frame()).toContain("d-scope_learned");
+  expect(frame()).not.toContain("d-drop");
+  await press("f"); // all
+  expect(frame()).toContain("d-up");
+  await press("p"); // a
+  expect(frame()).toContain("profile:a");
+  expect(frame()).not.toContain("d-scope_learned");
+  await press("p"); // b
+  expect(frame()).not.toContain("d-up");
+  await press("p"); // all
+  expect(frame()).toContain("d-up");
+  await press("/");
+  await type("needle"); // letters must not trigger bindings
+  expect(frame()).toContain("/needle");
+  await press("enter");
+  expect(frame()).not.toContain("d-up");
+  expect(frame()).toContain("needle");
+  await press("/");
+  await press("escape");
+  expect(frame()).toContain("d-up");
+  await press("g");
+  await press("G");
+  expect(currentView()).toBe("logs");
+
+  const dir = mkdtempSync(join(tmpdir(), "vpn-tui-"));
+  const old = process.env.XDG_DATA_HOME;
+  process.env.XDG_DATA_HOME = dir;
+  try {
+    await press("f"); await press("f"); // alerts
+    t!.mockInput.pressKey("e", { shift: true }); await frames();
+    const d = join(dir, "vpn-tui"), files = readdirSync(d);
+    expect(files).toHaveLength(1);
+    expect(files[0]).toMatch(/^logs-\d{8}-\d{6}\.jsonl$/);
+    expect(statSync(d).mode & 0o777).toBe(0o700);
+    expect(statSync(join(d, files[0]!)).mode & 0o777).toBe(0o600);
+    const rows = readFileSync(join(d, files[0]!), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(rows.map((r) => r.kind)).toEqual(["drop", "route_leak"]);
+    expect(notifications().some((n) => n.kind === "success" && n.message.includes(d))).toBe(true);
+  } finally {
+    if (old === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = old;
+  }
+});
+
+test("eventColor and bold set", () => {
+  for (const k of ["route_leak", "panic_off", "drop", "lock", "error"]) expect(eventColor(k)).toBe(theme.error);
+  expect(eventColor("egress")).toBe(theme.success);
+  expect(eventColor("reconnect")).toBe(theme.warning);
+  expect([...BOLD_KINDS].sort()).toEqual(["drop", "lock", "panic_off", "route_leak"]);
+});
+
+test("exportEvents: chmods an existing dir, ignores relative XDG_DATA_HOME", () => {
+  const old = process.env.XDG_DATA_HOME;
+  try {
+    const base = mkdtempSync(join(tmpdir(), "vpn-tui-"));
+    mkdirSync(join(base, "vpn-tui"), { mode: 0o755 });
+    chmodSync(join(base, "vpn-tui"), 0o755);
+    process.env.XDG_DATA_HOME = base;
+    exportEvents([]);
+    expect(statSync(join(base, "vpn-tui")).mode & 0o777).toBe(0o700);
+    const home = mkdtempSync(join(tmpdir(), "vpn-tui-home-"));
+    const spy = spyOn(os, "homedir").mockReturnValue(home);
+    process.env.XDG_DATA_HOME = "rel-data";
+    const p = exportEvents([]);
+    spy.mockRestore();
+    expect(p.startsWith(join(home, ".local/share/vpn-tui"))).toBe(true);
+    expect(existsSync(join(process.cwd(), "rel-data"))).toBe(false);
+  } finally {
+    if (old === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = old;
+  }
+});
+
+test("logs: export error is notified; g/G move the scroll position", async () => {
+  const events = Array.from({ length: 80 }, (_, i) => ({ time: "2026-01-01T10:00:00Z", profile: "a", state: "armed", kind: "up", detail: `row-${String(i).padStart(3, "0")}` }));
+  await mount(fakeStore({ profiles: [prof("a")], events }));
+  t!.mockInput.pressKey("l", { shift: true }); await frames();
+  expect(frame()).toContain("row-079");
+  expect(frame()).not.toContain("row-000");
+  await press("g");
+  expect(frame()).toContain("row-000");
+  expect(frame()).not.toContain("row-079");
+  t!.mockInput.pressKey("g", { shift: true }); await frames();
+  expect(frame()).toContain("row-079");
+  const old = process.env.XDG_DATA_HOME;
+  const file = join(mkdtempSync(join(tmpdir(), "vpn-tui-")), "f");
+  writeFileSync(file, "");
+  process.env.XDG_DATA_HOME = file;
+  try {
+    t!.mockInput.pressKey("e", { shift: true }); await frames();
+    expect(notifications().some((n) => n.kind === "error" && n.message.startsWith("Export failed"))).toBe(true);
+  } finally {
+    if (old === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = old;
+  }
 });

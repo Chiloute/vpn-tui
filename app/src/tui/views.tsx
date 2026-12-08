@@ -1,4 +1,7 @@
-import type { ScrollBoxRenderable } from "@opentui/core";
+import { TextAttributes, type ScrollBoxRenderable } from "@opentui/core";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { theme } from "ilovetui";
 import { KeyValue, ListRow, usePane } from "ilovetui/components";
 import { notify } from "ilovetui/context";
@@ -184,28 +187,73 @@ const localTime = (iso: string) => {
   return Number.isNaN(+d) ? iso : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 };
 export function eventColor(kind: string): string {
-  if (kind === "drop" || kind === "lock" || kind === "error") return theme.error;
+  if (kind === "drop" || kind === "lock" || kind === "error" || kind === "route_leak" || kind === "panic_off") return theme.error;
   if (kind === "reconnect") return theme.warning;
-  return kind === "up" ? theme.success : theme.text;
+  return kind === "up" || kind === "egress" ? theme.success : theme.text;
 }
+export const BOLD_KINDS = new Set(["drop", "lock", "route_leak", "panic_off"]);
 const line = (e: RpcEvent) => `${localTime(e.time)} ${(e.profile ?? "-").padEnd(10)} ${e.state.padEnd(12)} ${e.kind.padEnd(10)} ${e.detail}`;
+
+const KIND_GROUPS: Record<string, string[] | undefined> = {
+  all: undefined,
+  connection: ["up", "down", "reconnect", "reconcile"],
+  alerts: ["drop", "lock", "error", "route_leak", "panic_off"],
+  scope: ["scope_learned"],
+};
+const KIND_ORDER = Object.keys(KIND_GROUPS);
+
+/** Events matching the kind group, profile ("all" = any) and text search. */
+export function filterEvents(all: RpcEvent[], kind: string, profile: string, search: string): RpcEvent[] {
+  const kinds = KIND_GROUPS[kind], q = search.trim().toLowerCase();
+  return all.filter((e) => (!kinds || kinds.includes(e.kind)) && (profile === "all" || e.profile === profile) && (!q || line(e).toLowerCase().includes(q)));
+}
+
+/** Writes events as JSONL to $XDG_DATA_HOME/vpn-tui/logs-<stamp>.jsonl (dir 0700, file 0600, never overwrites); returns the path. */
+export function exportEvents(events: RpcEvent[], now = new Date()): string {
+  const xdg = process.env.XDG_DATA_HOME; // relative values are ignored (XDG spec)
+  const dir = join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".local", "share"), "vpn-tui");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const path = join(dir, `logs-${stamp}.jsonl`);
+  writeFileSync(path, events.map((e) => `${JSON.stringify(e)}\n`).join(""), { flag: "wx", mode: 0o600 });
+  return path;
+}
 
 function Logs() {
   const { state, bindings } = useTui();
   let box: ScrollBoxRenderable | undefined;
+  const [kind, setKind] = createSignal("all");
+  const [profile, setProfile] = createSignal("all");
+  const [search, setSearch] = createSignal("");
+  const [searching, setSearching] = createSignal(false);
+  const events = createMemo(() => filterEvents(state().events, kind(), profile(), search()));
+  const profileIds = createMemo(() => ["all", ...new Set(state().events.flatMap((e) => (e.profile ? [e.profile] : [])))]);
+  const exportLogs = () => {
+    try { void notify(`Exported ${events().length} events to ${exportEvents(events())}`, { kind: "success" }); }
+    catch (err) { void notify(`Export failed: ${(err as Error).message}`, { kind: "error" }); }
+  };
   bindCommands(bindings.logs, {
     "logs.nav": (k) => box?.scrollBy(dir(k)),
     "logs.page": (k) => box?.scrollBy(dir(k), "viewport"),
+    "logs.filterKind": () => setKind(KIND_ORDER[(KIND_ORDER.indexOf(kind()) + 1) % KIND_ORDER.length]!),
+    "logs.filterProfile": () => { const l = profileIds(); setProfile(l[(l.indexOf(profile()) + 1) % l.length]!); },
+    "logs.search": () => setSearching(true),
+    "logs.top": () => box?.scrollTo(0),
+    "logs.bottom": () => box?.scrollTo(box.scrollHeight),
+    "logs.export": exportLogs,
     "logs.back": () => setCurrentView("profiles"),
   }, usePane().target);
+  const active = () => [kind() !== "all" && `type:${kind()}`, profile() !== "all" && `profile:${profile()}`, search() && `/${search()}`].filter(Boolean).join(" ");
   return (
     <>
-      <Header title="Logs (7 days)" />
+      <Header title={`Logs (7 days)${active() ? ` [${active()}]` : ""}`} />
       <scrollbox ref={(e: ScrollBoxRenderable) => (box = e)} flexGrow={1} scrollY scrollX={false} focusable={false} stickyScroll stickyStart="bottom">
-        <For each={state().events} fallback={<text fg={theme.muted}>No events.</text>}>
-          {(e) => <text flexShrink={0} fg={eventColor(e.kind)} wrapMode="none">{line(e)}</text>}
+        <For each={events()} fallback={<text fg={theme.muted}>No events.</text>}>
+          {(e) => <text flexShrink={0} fg={eventColor(e.kind)} attributes={BOLD_KINDS.has(e.kind) ? TextAttributes.BOLD : 0} wrapMode="none">{line(e)}</text>}
         </For>
       </scrollbox>
+      <FilterPrompt open={searching()} title="Search logs" value={search()} onInput={setSearch} onClose={() => setSearching(false)} onClear={() => { setSearch(""); setSearching(false); }} />
     </>
   );
 }
