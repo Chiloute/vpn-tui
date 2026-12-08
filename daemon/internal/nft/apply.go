@@ -42,6 +42,9 @@ func (f *Firewall) apply(s state.Spec, m Mode) error {
 	c.AddTable(t)
 	c.DelTable(t)
 	c.AddTable(t)
+	for _, n := range rs.Counters {
+		c.AddObj(&nftables.CounterObj{Table: t, Name: n})
+	}
 	for _, ch := range []struct {
 		name  string
 		hook  *nftables.ChainHook
@@ -224,6 +227,16 @@ func (r Rule) exprs(c *nftables.Conn, t *nftables.Table) ([]expr.Any, error) {
 			}
 			e = append(e, l)
 		}
+	}
+	if r.Counter != "" {
+		e = append(e, &expr.Objref{Type: int(nftables.ObjTypeCounter), Name: r.Counter})
+	}
+	if r.Log != nil {
+		l := &expr.Log{Key: 1 << unix.NFTA_LOG_GROUP, Group: r.Log.Group}
+		if r.Log.Snaplen > 0 { // present means copy_len: 0 would truncate the whole payload
+			l.Key, l.Snaplen = l.Key|1<<unix.NFTA_LOG_SNAPLEN, r.Log.Snaplen
+		}
+		return append(e, l), nil
 	}
 	if r.Masq {
 		return append(e, &expr.Masq{}), nil

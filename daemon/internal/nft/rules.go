@@ -11,8 +11,21 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Chiloute/vpn-tui/daemon/internal/evidence"
 	"github.com/Chiloute/vpn-tui/daemon/internal/state"
 )
+
+// Named counters (objects of the table) bumped in front of the blocked-attempt drops under evidence.
+const (
+	CounterBlockedScope     = "ev_blocked_scope"
+	CounterBlockedForbidden = "ev_blocked_forbidden"
+)
+
+// Log is an NFLOG statement.
+type Log struct {
+	Group   uint16
+	Snaplen uint32 // 0: attribute omitted, the nflog instance copy_range (tcpdump -s 0) decides: whole packet
+}
 
 // Mode selects the ruleset flavour.
 type Mode int
@@ -41,18 +54,34 @@ type Rule struct {
 	SkUID    *uint32        // meta skuid <uid> (output chain only)
 	Proto    string         // "udp" | "tcp"; requires Ports
 	Ports    []int          // <proto> dport <port | { ports }>
+	Counter  string         // counter name "<Counter>" (named object of the table)
+	Log      *Log           // log group G snaplen N; a rule with Counter/Log has no verdict
 	Drop     bool
 	Masq     bool // verdict masquerade (postrouting nat chain)
 }
 
 // Input and Post are optional chains (empty: not emitted). Input only carries the
 // exec namespace isolation; Post is the nat postrouting chain.
-type Ruleset struct{ Output, Forward, Input, Post []Rule }
+type Ruleset struct {
+	Output, Forward, Input, Post []Rule
+	Counters                     []string // named counter objects, sorted
+}
 
 var ifaceRe = regexp.MustCompile(`^[A-Za-z0-9_.@:-]{1,15}$`)
 
 func accept(r Rule) Rule { return r }
 func drop(r Rule) Rule   { r.Drop = true; return r }
+
+// withEvidence puts in front of each drop of l a rule with the same match that counts and logs, then continues.
+func withEvidence(l []Rule, counter string, lg *Log) []Rule {
+	var out []Rule
+	for _, r := range l {
+		e := r
+		e.Drop, e.Counter, e.Log = false, counter, lg
+		out = append(out, e, r)
+	}
+	return out
+}
 
 // normalize sorts, dedups and drops prefixes covered by another one.
 func normalize(ps []netip.Prefix) []netip.Prefix {
@@ -110,12 +139,24 @@ func Build(s state.Spec, m Mode) (Ruleset, error) {
 	if err != nil {
 		return Ruleset{}, err
 	}
+	var lg *Log
+	var counters []string
+	if ev := s.Profile.Evidence; ev.Enabled {
+		lg = &Log{Group: evidence.NflogGroup, Snaplen: 256}
+		if ev.FullPayload {
+			lg.Snaplen = 0
+		}
+	}
 	var forb []Rule // forbidden hosts, dropped even through the tunnel
 	if len(f4) > 0 {
 		forb = append(forb, drop(Rule{Daddr: f4}))
 	}
 	if len(f6) > 0 {
 		forb = append(forb, drop(Rule{Daddr: f6}))
+	}
+	if lg != nil && len(forb) > 0 {
+		forb = withEvidence(forb, CounterBlockedForbidden, lg)
+		counters = append(counters, CounterBlockedForbidden)
 	}
 	// Choice: forbidden is evaluated before the endpoints, except for an endpoint
 	// whose IP lies inside forbidden: it is accepted first, otherwise the VPN
@@ -144,7 +185,7 @@ func Build(s state.Spec, m Mode) (Ruleset, error) {
 			out = append(out, accept(Rule{SkUID: &zero, Proto: "udp", Ports: []int{53}}),
 				accept(Rule{SkUID: &zero, Proto: "tcp", Ports: []int{53}}))
 		}
-		rs := Ruleset{Output: append(out, drop(Rule{})), Forward: slices.Concat(forb, []Rule{drop(Rule{})})}
+		rs := Ruleset{Output: append(out, drop(Rule{})), Forward: slices.Concat(forb, []Rule{drop(Rule{})}), Counters: counters}
 		if x := s.ExecIface; x != "" { // explicit: the exec namespace never goes anywhere nor reaches the host
 			rs.Forward = slices.Concat(forb, []Rule{drop(Rule{Iif: x}), drop(Rule{})})
 			rs.Input = []Rule{drop(Rule{Iif: x})}
@@ -170,6 +211,10 @@ func Build(s state.Spec, m Mode) (Ruleset, error) {
 	}
 	if len(s6) > 0 {
 		common = append(common, drop(Rule{Daddr: s6, NotDaddr: x6}))
+	}
+	if lg != nil && len(common) > 0 {
+		common = withEvidence(common, CounterBlockedScope, lg)
+		counters = append(counters, CounterBlockedScope)
 	}
 	tun := accept(Rule{Oif: s.Iface})
 
@@ -200,7 +245,8 @@ func Build(s state.Spec, m Mode) (Ruleset, error) {
 	if !k.AllowInternet {
 		out, fwd = append(out, drop(Rule{})), append(fwd, drop(Rule{}))
 	}
-	rs := Ruleset{Output: out, Forward: fwd, Input: xin, Post: xpost}
+	slices.Sort(counters)
+	rs := Ruleset{Output: out, Forward: fwd, Input: xin, Post: xpost, Counters: counters}
 	if k.NAT {
 		rs.Post = append(rs.Post, Rule{Oif: s.Iface, Masq: true})
 	}
@@ -257,8 +303,19 @@ func (r Rule) String() string {
 		}
 		f = append(f, r.Proto+" dport { "+strings.Join(p, ", ")+" }")
 	}
+	if r.Counter != "" {
+		f = append(f, `counter name "`+r.Counter+`"`)
+	}
+	if r.Log != nil {
+		l := "log group " + strconv.Itoa(int(r.Log.Group))
+		if r.Log.Snaplen > 0 {
+			l += " snaplen " + strconv.Itoa(int(r.Log.Snaplen))
+		}
+		f = append(f, l)
+	}
 	if r.Masq {
 		f = append(f, "masquerade")
+	} else if r.Log != nil {
 	} else if r.Drop {
 		f = append(f, "drop")
 	} else {
@@ -271,6 +328,9 @@ func (r Rule) String() string {
 func (r Ruleset) Render() string {
 	var b strings.Builder
 	b.WriteString("table inet " + TableName + " {\n")
+	for _, n := range r.Counters {
+		b.WriteString("\tcounter " + n + " {\n\t\tpackets 0 bytes 0\n\t}\n")
+	}
 	for _, c := range []struct {
 		name  string
 		rules []Rule

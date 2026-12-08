@@ -1,0 +1,31 @@
+table inet vpn_tui {
+	counter ev_blocked_forbidden {
+		packets 0 bytes 0
+	}
+	counter ev_blocked_scope {
+		packets 0 bytes 0
+	}
+	chain output {
+		type filter hook output priority filter - 10; policy accept;
+		oifname "lo" accept
+		ip daddr { 10.10.9.0/24 } counter name "ev_blocked_forbidden" log group 7351
+		ip daddr { 10.10.9.0/24 } drop
+		ip6 daddr { fd00:bad::/32 } counter name "ev_blocked_forbidden" log group 7351
+		ip6 daddr { fd00:bad::/32 } drop
+		oifname "tun0" accept
+		ip daddr 203.0.113.7 udp dport 51820 accept
+		ip daddr { 10.10.0.0/16 } counter name "ev_blocked_scope" log group 7351
+		ip daddr { 10.10.0.0/16 } drop
+	}
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		ip daddr { 10.10.9.0/24 } counter name "ev_blocked_forbidden" log group 7351
+		ip daddr { 10.10.9.0/24 } drop
+		ip6 daddr { fd00:bad::/32 } counter name "ev_blocked_forbidden" log group 7351
+		ip6 daddr { fd00:bad::/32 } drop
+		iifname "tun0" ct state invalid,new drop
+		oifname "tun0" accept
+		ip daddr { 10.10.0.0/16 } counter name "ev_blocked_scope" log group 7351
+		ip daddr { 10.10.0.0/16 } drop
+	}
+}

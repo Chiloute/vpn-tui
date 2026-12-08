@@ -7,6 +7,8 @@ package nft
 // Skipped without CAP_NET_ADMIN or without the nft binary in PATH.
 
 import (
+	"encoding/binary"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -18,8 +20,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Chiloute/vpn-tui/daemon/internal/evidence"
 	"github.com/Chiloute/vpn-tui/daemon/internal/isolate"
 	"github.com/Chiloute/vpn-tui/daemon/internal/state"
+	"github.com/google/nftables"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
@@ -421,5 +425,132 @@ func TestBehaviorExec(t *testing.T) {
 	send("10.10.0.5:51820")
 	if txPackets(t, "tun0") != tun0 {
 		t.Error("the namespace reaches the tunnel while locked")
+	}
+}
+
+func counterPackets(t *testing.T, name string) (uint64, bool) {
+	t.Helper()
+	c, err := nftables.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseLasting()
+	objs, err := c.GetObjects(&nftables.Table{Family: nftables.TableFamilyINet, Name: TableName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range objs {
+		if co, ok := o.(*nftables.CounterObj); ok && co.Name == name {
+			return co.Packets, true
+		}
+	}
+	return 0, false
+}
+
+// TestBehaviorEvidenceCounters: the logging rules count blocked attempts without changing any verdict.
+func TestBehaviorEvidenceCounters(t *testing.T) {
+	needNetns(t)
+	t.Cleanup(func() { DeleteTable() })
+	dummy(t, "tun0", "10.10.0.1/16")
+	dummy(t, "eth1", "10.20.0.1/16")
+	s := spec(true, false, false, []string{"10.10.0.0/16", "10.20.0.0/16"}, nil, state.Endpoint{IP: netip4("203.0.113.7"), Port: 51820, Proto: "udp"})
+	s.Iface = "tun0"
+	s.Profile.Scope.Forbidden = []string{"10.10.9.0/24"}
+	for _, ev := range []bool{false, true} {
+		s.Profile.Evidence.Enabled = ev
+		if err := New().Arm(s); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []struct{ ip, counter string }{{"10.10.9.5", CounterBlockedForbidden}, {"10.20.0.5", CounterBlockedScope}} {
+			before, found := counterPackets(t, c.counter)
+			if found != ev {
+				t.Fatalf("evidence=%v: counter %s present=%v", ev, c.counter, found)
+			}
+			if err := udpSend(c.ip); !errors.Is(err, syscall.EPERM) {
+				t.Errorf("evidence=%v: send %s err=%v, want EPERM", ev, c.ip, err)
+			}
+			if after, _ := counterPackets(t, c.counter); ev && after <= before {
+				t.Errorf("counter %s did not move (%d -> %d)", c.counter, before, after)
+			}
+		}
+		if err := udpSend("10.10.0.5"); err != nil {
+			t.Errorf("evidence=%v: scope via tunnel blocked: %v", ev, err)
+		}
+	}
+}
+
+// nflogPayload binds a raw NFLOG listener on group, runs send, and returns the length of the first packet payload.
+func nflogPayload(t *testing.T, group uint16, send func()) int {
+	t.Helper()
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_NETFILTER)
+	if err != nil {
+		t.Skipf("netlink netfilter socket: %v", err)
+	}
+	defer unix.Close(fd)
+	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		t.Skip(err)
+	}
+	cfg := func(attr []byte) {
+		m := make([]byte, 16+4, 64)
+		binary.NativeEndian.PutUint16(m[4:], 4<<8|1) // NFNL_SUBSYS_ULOG, NFULNL_MSG_CONFIG
+		binary.NativeEndian.PutUint16(m[6:], unix.NLM_F_REQUEST|unix.NLM_F_ACK)
+		m[16] = unix.AF_UNSPEC
+		binary.BigEndian.PutUint16(m[18:], group)
+		m = append(m, attr...)
+		binary.NativeEndian.PutUint32(m, uint32(len(m)))
+		if _, err := unix.Write(fd, m); err != nil {
+			t.Skip(err)
+		}
+		buf := make([]byte, 4096)
+		if n, err := unix.Read(fd, buf); err != nil || n < 20 || int32(binary.NativeEndian.Uint32(buf[16:])) != 0 {
+			t.Skipf("nflog config refused (%d, %v)", n, err)
+		}
+	}
+	cfg([]byte{5, 0, 1, 0, 1, 0, 0, 0})                    // NFULA_CFG_CMD: bind
+	cfg([]byte{10, 0, 2, 0, 0, 0, 0xff, 0xff, 2, 0, 0, 0}) // NFULA_CFG_MODE: copy packet, range 0xffff
+	send()
+	unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 2})
+	buf := make([]byte, 1<<16)
+	n, err := unix.Read(fd, buf)
+	if err != nil {
+		t.Fatalf("no NFLOG packet: %v", err)
+	}
+	for a := buf[:n][20:]; len(a) >= 4; {
+		l, ty := int(binary.NativeEndian.Uint16(a)), binary.NativeEndian.Uint16(a[2:])&0x7fff
+		if ty == 9 { // NFULA_PAYLOAD
+			return l - 4
+		}
+		if l < 4 || (l+3)&^3 > len(a) {
+			break
+		}
+		a = a[(l+3)&^3:]
+	}
+	t.Fatal("NFLOG message without payload")
+	return 0
+}
+
+// TestEvidenceNflogPayload: the snaplen 256 logs at most 256 bytes, full_payload delivers the whole packet.
+func TestEvidenceNflogPayload(t *testing.T) {
+	needNetns(t)
+	t.Cleanup(func() { DeleteTable() })
+	dummy(t, "tun0", "10.10.0.1/16")
+	s := spec(true, false, false, []string{"10.10.0.0/16"}, nil, state.Endpoint{IP: netip4("203.0.113.7"), Port: 51820, Proto: "udp"})
+	s.Iface = "tun0"
+	s.Profile.Scope.Forbidden = []string{"10.10.9.0/24"}
+	s.Profile.Evidence.Enabled = true
+	for _, full := range []bool{false, true} {
+		s.Profile.Evidence.FullPayload = full
+		if err := New().Arm(s); err != nil {
+			t.Fatal(err)
+		}
+		got := nflogPayload(t, evidence.NflogGroup, func() {
+			if c, err := net.Dial("udp", "10.10.9.5:51820"); err == nil {
+				c.Write(make([]byte, 600))
+				c.Close()
+			}
+		})
+		if full && got != 628 || !full && (got == 0 || got > 256) {
+			t.Errorf("full=%v: payload %d bytes", full, got)
+		}
 	}
 }

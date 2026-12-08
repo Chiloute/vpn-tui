@@ -72,6 +72,12 @@ func goldenCases() map[string]struct {
 		return c{x, m}
 	}
 	out["armed_exec"], out["armed_exec_nat"], out["locked_exec"] = exec(Armed, false), exec(Armed, true), exec(Locked, false)
+	evid := func(m Mode, full bool) c {
+		x := forb(m, false, ep4)
+		x.s.Profile.Evidence = profile.Evidence{Enabled: true, FullPayload: full}
+		return x
+	}
+	out["armed_evidence"], out["armed_evidence_full"], out["locked_evidence"] = evid(Armed, false), evid(Armed, true), evid(Locked, false)
 	out["locked_resolve"] = c{spec(true, true, true, v4, nil, ep4), LockedResolve}
 	for i := range 8 {
 		a, v, d := i&1 != 0, i&2 != 0, i&4 != 0
