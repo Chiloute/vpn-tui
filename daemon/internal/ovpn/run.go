@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,6 +72,46 @@ type StartOpts struct {
 	Username, Password string     // empty if no auth-user-pass
 	User, Group        string     // empty = no privilege drop
 	ConnectTimeout     time.Duration
+	// OTP answers a static-challenge through the management interface (SCRV1); the auth file is then not used.
+	OTP string
+}
+
+// Pushed is the DNS configuration pushed by the server (PUSH_REPLY dhcp-options).
+type Pushed struct {
+	DNS     []netip.Addr
+	Domains []string
+}
+
+var domainRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+
+// parsePush extracts DNS/domains from a line containing PUSH_REPLY; invalid entries are ignored.
+func parsePush(line string) (Pushed, bool) {
+	_, rest, ok := strings.Cut(line, "PUSH_REPLY,")
+	if !ok {
+		return Pushed{}, false
+	}
+	var pu Pushed
+	for _, it := range strings.Split(strings.TrimSuffix(strings.TrimSpace(rest), "'"), ",") {
+		f := strings.Fields(it)
+		if len(f) != 3 || f[0] != "dhcp-option" {
+			continue
+		}
+		switch strings.ToUpper(f[1]) {
+		case "DNS", "DNS6":
+			if a, err := netip.ParseAddr(f[2]); err == nil {
+				a = a.WithZone("").Unmap()
+				if !slices.Contains(pu.DNS, a) {
+					pu.DNS = append(pu.DNS, a)
+				}
+			}
+		case "DOMAIN", "DOMAIN-SEARCH":
+			d := strings.ToLower(strings.TrimSuffix(f[2], "."))
+			if len(d) <= 253 && domainRe.MatchString(d) && !slices.Contains(pu.Domains, d) {
+				pu.Domains = append(pu.Domains, d)
+			}
+		}
+	}
+	return pu, true
 }
 
 // Process is a running OpenVPN.
@@ -85,6 +128,7 @@ type Process struct {
 	stopErr             error
 	mu                  sync.Mutex
 	localIP             netip.Addr
+	pushed              Pushed
 	failErr, waitErr    error
 	pid                 int      // adopted process only (cmd == nil)
 	files               []string // adopted process: runtime files removed by Stop
@@ -106,6 +150,13 @@ func (p *Process) LocalIP() netip.Addr {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.localIP
+}
+
+// Pushed returns a copy of the last DNS configuration pushed by the server.
+func (p *Process) Pushed() Pushed {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return Pushed{slices.Clone(p.pushed.DNS), slices.Clone(p.pushed.Domains)}
 }
 
 func (p *Process) fail(err error) {
@@ -150,7 +201,7 @@ func runtimeConf(san []byte, rs []Resolved) []byte {
 func buildArgs(o StartOpts, conf, sock, auth string) []string {
 	a := []string{"--config", conf, "--dev", o.Iface, "--dev-type", "tun", "--script-security", "1",
 		"--management", sock, "unix", "--management-hold", "--management-query-passwords"}
-	if o.Username != "" {
+	if o.Username != "" && o.OTP == "" {
 		a = append(a, "--auth-user-pass", auth)
 	}
 	a = append(a, "--auth-nocache", "--auth-retry", "none", "--verb", "3")
@@ -164,8 +215,11 @@ func buildArgs(o StartOpts, conf, sock, auth string) []string {
 }
 
 // redact masks the secrets in an OpenVPN log line.
-func redact(line, user, pass string) string {
-	for _, s := range []string{user, pass} {
+func redact(line, user, pass string, more ...string) string {
+	if strings.Contains(line, "SCRV1:") {
+		return "[redacted]"
+	}
+	for _, s := range append([]string{user, pass}, more...) {
 		if s != "" && strings.Contains(line, s) {
 			return "[redacted]"
 		}
@@ -202,7 +256,13 @@ func (p *Process) logLines(r io.Reader) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 4096), 64<<10)
 	for sc.Scan() {
-		slog.Info("openvpn", "line", redact(sc.Text(), p.o.Username, p.o.Password))
+		l := sc.Text()
+		if pu, ok := parsePush(l); ok {
+			p.mu.Lock()
+			p.pushed = pu
+			p.mu.Unlock()
+		}
+		slog.Info("openvpn", "line", redact(l, p.o.Username, p.o.Password, p.o.OTP))
 	}
 	io.Copy(io.Discard, r) // never block OpenVPN on a full pipe
 }
@@ -226,6 +286,17 @@ func (p *Process) consume() {
 				p.markDead()
 			}
 		case "PASSWORD":
+			if p.o.OTP != "" && strings.HasPrefix(n.Text, "Need 'Auth' username/password SC:") {
+				sc := "SCRV1:" + base64.StdEncoding.EncodeToString([]byte(p.o.Password)) + ":" + base64.StdEncoding.EncodeToString([]byte(p.o.OTP))
+				err := p.m.command("username " + mgmtQuote("Auth") + " " + mgmtQuote(p.o.Username))
+				if err == nil {
+					err = p.m.command("password " + mgmtQuote("Auth") + " " + mgmtQuote(sc))
+				}
+				if err != nil {
+					p.fail(errors.New("static-challenge answer failed"))
+				}
+				continue
+			}
 			p.fail(errors.New("authentication required"))
 		case "FATAL":
 			p.fail(fmt.Errorf("openvpn fatal: %s", n.Text))
@@ -264,7 +335,7 @@ func Start(ctx context.Context, o StartOpts) (_ *Process, err error) {
 	if o.Config == nil || len(o.Remotes) == 0 || o.RunDir == "" || o.ID == "" || o.Iface == "" {
 		return nil, errors.New("incomplete launch options")
 	}
-	if strings.ContainsAny(o.Username+o.Password, "\n\r\x00") {
+	if strings.ContainsAny(o.Username+o.Password+o.OTP, "\n\r\x00") {
 		return nil, errors.New("invalid credentials (newline)")
 	}
 	p := &Process{
@@ -274,7 +345,7 @@ func Start(ctx context.Context, o StartOpts) (_ *Process, err error) {
 		connected: make(chan struct{}), consumed: make(chan struct{}),
 	}
 	defer func() {
-		if o.Username != "" {
+		if o.Username != "" && o.OTP == "" {
 			os.Remove(p.auth)
 		}
 		if err != nil {
@@ -287,7 +358,7 @@ func Start(ctx context.Context, o StartOpts) (_ *Process, err error) {
 	if err = writeNew(p.conf, runtimeConf(o.Config.Sanitized, o.Remotes)); err != nil {
 		return nil, err
 	}
-	if o.Username != "" {
+	if o.Username != "" && o.OTP == "" {
 		if err = writeNew(p.auth, []byte(o.Username+"\n"+o.Password+"\n")); err != nil {
 			return nil, err
 		}

@@ -50,6 +50,7 @@ func fakeOpenVPN(mode string) {
 		fmt.Fprintf(os.Stderr, "fake: auth %q\n", b) // must be masked by the logger
 	}
 	fmt.Fprintln(os.Stderr, "fake: started")
+	fmt.Fprintln(os.Stderr, "PUSH: Received control message: 'PUSH_REPLY,dhcp-option DNS 10.8.0.1,dhcp-option DNS6 fd00::1,dhcp-option DNS bogus,dhcp-option DOMAIN Corp.Example.com,dhcp-option DOMAIN-SEARCH bad_dom!,auth-token SESS_X,ifconfig 10.8.0.6 10.8.0.5'")
 	os.Remove(arg("--management"))
 	l, err := net.Listen("unix", arg("--management"))
 	if err != nil {
@@ -74,6 +75,15 @@ func fakeOpenVPN(mode string) {
 			fmt.Fprint(c, "SUCCESS: hold release succeeded\r\n")
 			switch mode {
 			case "hang":
+			case "otp":
+				fmt.Fprint(c, ">PASSWORD:Need 'Auth' username/password SC:1,Enter OTP\r\n")
+				for _, w := range []string{`username "Auth" "alice"`, `password "Auth" "SCRV1:UzNjcmV0UHc=:MTIzNDU2"`} {
+					if !sc.Scan() || sc.Text() != w {
+						os.Exit(6)
+					}
+					fmt.Fprint(c, "SUCCESS: ok\r\n")
+				}
+				fmt.Fprint(c, ">STATE:1700000000,CONNECTED,SUCCESS,10.8.0.6,203.0.113.1,1194,192.0.2.1,50000,\r\n")
 			case "password":
 				fmt.Fprint(c, ">PASSWORD:Need 'Auth' username/password\r\n")
 			default:
@@ -136,6 +146,12 @@ func TestRedact(t *testing.T) {
 		if got := redact(tc.in, "alice", "S3cretPw"); got != tc.want {
 			t.Errorf("redact(%q) = %q", tc.in, got)
 		}
+	}
+	if got := redact("otp is 123456 ok", "alice", "S3cretPw", "123456"); got != "[redacted]" {
+		t.Errorf("otp not redacted: %q", got)
+	}
+	if got := redact("password SCRV1:abc:def", "", ""); got != "[redacted]" {
+		t.Errorf("SCRV1 not redacted: %q", got)
 	}
 	if got := redact("anything", "", ""); got != "anything" {
 		t.Errorf("empty secrets: %q", got)
@@ -251,6 +267,35 @@ func TestStartStopOK(t *testing.T) {
 	}
 	if !strings.Contains(out, "[redacted]") || !strings.Contains(out, "fake: started") {
 		t.Errorf("unexpected logs : %s", out)
+	}
+}
+
+func TestStartOTPAndPushed(t *testing.T) {
+	var logs syncBuf
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(old)
+
+	o := testOpts(t, "otp")
+	o.Username, o.Password, o.OTP = "alice", "S3cretPw", "123456"
+	p, err := Start(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Stop()
+	var pu Pushed
+	for i := 0; i < 100; i++ {
+		if pu = p.Pushed(); len(pu.Domains) > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	wantDNS := []netip.Addr{netip.MustParseAddr("10.8.0.1"), netip.MustParseAddr("fd00::1")}
+	if !slices.Equal(pu.DNS, wantDNS) || !slices.Equal(pu.Domains, []string{"corp.example.com"}) {
+		t.Errorf("pushed = %+v", pu)
+	}
+	if out := logs.String(); strings.Contains(out, "123456") || strings.Contains(out, "SCRV1") || strings.Contains(out, "SESS_X") {
+		t.Errorf("secret in logs: %s", out)
 	}
 }
 

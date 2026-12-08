@@ -115,3 +115,8 @@ func (m *mgmt) command(cmd string) error {
 }
 
 func (m *mgmt) Close() { m.conn.Close() }
+
+// mgmtQuote quotes a management argument (escaping \ and ").
+func mgmtQuote(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+}

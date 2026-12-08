@@ -84,3 +84,9 @@ func TestMgmtCommand(t *testing.T) {
 		t.Fatal("ERROR: expected")
 	}
 }
+
+func TestMgmtQuote(t *testing.T) {
+	if got := mgmtQuote(`a"b\c`); got != `"a\"b\\c"` {
+		t.Errorf("mgmtQuote = %s", got)
+	}
+}
