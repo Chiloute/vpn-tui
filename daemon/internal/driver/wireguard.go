@@ -20,11 +20,11 @@ type WireGuard struct {
 	HandshakeTimeout time.Duration // default 180s
 	CheckEvery       time.Duration // default 5s
 	HandshakeWait    time.Duration // max wait for the first handshake in Up, default 10s (not --connect-timeout: main.go is out of scope)
-	DNS              *dns.Resolved // nil: profile DNS is not applied
+	DNS              dns.Backend   // nil: DNS is not applied (warned)
 }
 
 // tunnel wraps a link; a stale handshake kills it like a vanished interface does.
-func (d WireGuard) tunnel(ctx context.Context, p *profile.Profile, l *wg.Link) *tunnel {
+func (d WireGuard) tunnel(ctx context.Context, p *profile.Profile, l *wg.Link) (*tunnel, []string) {
 	to, every := d.HandshakeTimeout, d.CheckEvery
 	if to <= 0 {
 		to = 180 * time.Second
@@ -34,9 +34,10 @@ func (d WireGuard) tunnel(ctx context.Context, p *profile.Profile, l *wg.Link) *
 	}
 	start := time.Now()
 	idx := ifindex() // shortcut: a reconnection racing the teardown is only vetoed once its iface exists
+	stop, warns := withDNS(ctx, d.DNS, p, nil, l.Down)
 	return newTunnel(func(ctx context.Context) <-chan struct{} {
 		return watchHandshake(ctx, l.LastHandshake, func() uint64 { _, tx := l.Stats(); return tx }, start, to, every, time.Now)
-	}, withDNS(ctx, d.DNS, p, l.Down), l.Stats, func() bool { cur := ifindex(); return cur == 0 || cur == idx })
+	}, stop, l.Stats, func() bool { cur := ifindex(); return cur == 0 || cur == idx }), warns
 }
 
 // Adopt re-attaches to the interface left by a previous daemon.
@@ -48,12 +49,20 @@ func (d WireGuard) Adopt(ctx context.Context, p *profile.Profile, iface string, 
 	if err != nil {
 		return nil, state.Info{}, err
 	}
-	return d.tunnel(ctx, p, l), d.info(), nil
+	return d.finish(ctx, p, l)
+}
+
+func (d WireGuard) finish(ctx context.Context, p *profile.Profile, l *wg.Link) (state.Tunnel, state.Info, error) {
+	t, warns := d.tunnel(ctx, p, l)
+	info := d.info()
+	info.Warnings = warns
+	return t, info, nil
 }
 
 func (WireGuard) info() state.Info {
 	info := state.Info{Iface: Iface, Learned: learned()}
 	info.LHOST, _ = netinfo.IPv4(Iface) // IPv6-only tunnel: no LHOST
+	info.LHOST6, _ = netinfo.IPv6(Iface)
 	return info
 }
 
@@ -120,7 +129,7 @@ func (d WireGuard) Up(ctx context.Context, p *profile.Profile, s state.Secrets, 
 	if err := l.AwaitHandshake(ctx, c, wait); err != nil { // tears the link down on failure
 		return nil, state.Info{}, err
 	}
-	return d.tunnel(ctx, p, l), d.info(), nil
+	return d.finish(ctx, p, l)
 }
 
 // ifindex returns the index of the tunnel interface (0 if absent).

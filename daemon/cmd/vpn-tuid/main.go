@@ -47,6 +47,7 @@ func main() {
 	panicOff := flag.Bool("panic-off", false, "tear everything down (firewall, tunnel, markers) and exit; needs no daemon")
 	restoreLock := flag.Bool("restore-lock", false, "oneshot at boot: re-apply the kill switch lock if the armed marker exists, then exit")
 	resolvectl := flag.String("resolvectl", "", "resolvectl binary (default: looked up in PATH; none found: profile DNS disabled)")
+	resolvconf := flag.String("resolvconf", "", "resolvconf binary (default: looked up in PATH; fallback when resolvectl is unusable)")
 	verifyJ := flag.Bool("verify-journal", false, "check the events journal hash chain (uses --cache-dir); exit 1 at the first altered line")
 	ver := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
@@ -60,7 +61,10 @@ func main() {
 	if *resolvectl == "" {
 		*resolvectl, _ = exec.LookPath("resolvectl") // empty: DNS disabled, warned at Up if a profile needs it
 	}
-	o := opts{resolvectl: *resolvectl, socket: *socket, group: *group, stateDir: *stateDir, runDir: *runDir, cacheDir: *cacheDir, openvpn: *openvpn,
+	if *resolvconf == "" {
+		*resolvconf, _ = exec.LookPath("resolvconf")
+	}
+	o := opts{resolvectl: *resolvectl, resolvconf: *resolvconf, socket: *socket, group: *group, stateDir: *stateDir, runDir: *runDir, cacheDir: *cacheDir, openvpn: *openvpn,
 		ovpnUser: *ovpnUser, ovpnGroup: *ovpnGroup, marker: *marker, connTimeout: *connTimeout, idle: *idle,
 		maxBackoff: *maxBackoff, hsTimeout: *hsTimeout, journalAge: *journalAge, maxAttempts: *maxAttempts}
 	var err error
@@ -81,20 +85,20 @@ func main() {
 }
 
 type opts struct {
-	resolvectl, socket, group, stateDir, runDir, cacheDir, openvpn, ovpnUser, ovpnGroup, marker string
-	connTimeout, idle, maxBackoff, hsTimeout, journalAge                                        time.Duration
-	maxAttempts                                                                                 int
+	resolvectl, resolvconf, socket, group, stateDir, runDir, cacheDir, openvpn, ovpnUser, ovpnGroup, marker string
+	connTimeout, idle, maxBackoff, hsTimeout, journalAge                                                    time.Duration
+	maxAttempts                                                                                             int
 }
 
 func (o opts) journal() string { return filepath.Join(o.cacheDir, "events.jsonl") }
 
 // manager builds the Manager shared by the daemon and --restore-lock.
-func (o opts) manager(store *profile.Store) *state.Manager {
+func (o opts) manager(store *profile.Store, be dns.Backend) *state.Manager {
 	m := &state.Manager{
 		Drivers: map[string]state.Driver{
-			profile.TypeWireGuard: driver.WireGuard{Store: store, HandshakeTimeout: o.hsTimeout, DNS: &dns.Resolved{Bin: o.resolvectl}},
+			profile.TypeWireGuard: driver.WireGuard{Store: store, HandshakeTimeout: o.hsTimeout, DNS: be},
 			profile.TypeOpenVPN: driver.OpenVPN{Store: store, RunDir: o.runDir, Bin: o.openvpn,
-				User: o.ovpnUser, Group: o.ovpnGroup, ConnectTimeout: o.connTimeout, DNS: &dns.Resolved{Bin: o.resolvectl}},
+				User: o.ovpnUser, Group: o.ovpnGroup, ConnectTimeout: o.connTimeout, DNS: be},
 		},
 		FW:          nft.New(),
 		Bus:         events.NewBus(o.journal()),
@@ -128,7 +132,7 @@ func restoreLockCmd(o opts) error {
 	if err := os.MkdirAll(o.cacheDir, 0o750); err != nil {
 		return err
 	}
-	return o.manager(&profile.Store{Root: o.stateDir}).RestoreLock()
+	return o.manager(&profile.Store{Root: o.stateDir}, nil).RestoreLock() // no DNS probe on the boot path
 }
 
 func run(o opts) error {
@@ -142,7 +146,7 @@ func run(o opts) error {
 	if err := os.MkdirAll(o.cacheDir, 0o750); err != nil {
 		return err
 	}
-	mgr := o.manager(store)
+	mgr := o.manager(store, dns.Detect(o.resolvectl, o.resolvconf, nil))
 	srv, err := rpc.New()
 	if err != nil {
 		return err

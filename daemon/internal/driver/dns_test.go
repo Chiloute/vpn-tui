@@ -3,52 +3,75 @@ package driver
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"reflect"
 	"testing"
+	"time"
 
-	"github.com/Chiloute/vpn-tui/daemon/internal/dns"
+	"github.com/Chiloute/vpn-tui/daemon/internal/ovpn"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
 )
 
+type fakeDNS struct {
+	servers []netip.Addr
+	domains []string
+	force   bool
+	applied int
+	reverts int
+	err     error
+}
+
+func (f *fakeDNS) Name() string { return "fake" }
+func (f *fakeDNS) Apply(_ context.Context, _ string, s []netip.Addr, d []string, force bool) error {
+	f.applied++
+	f.servers, f.domains, f.force = s, d, force
+	return f.err
+}
+func (f *fakeDNS) Revert(context.Context, string) error { f.reverts++; return nil }
+
 func TestWithDNS(t *testing.T) {
-	var calls [][]string
-	var fail error
-	r := &dns.Resolved{Bin: "rc", Run: func(_ context.Context, _ string, a ...string) error {
-		calls = append(calls, a)
-		return fail
-	}}
+	pushedWait = 50 * time.Millisecond
+	push := func() ovpn.Pushed {
+		return ovpn.Pushed{DNS: []netip.Addr{netip.MustParseAddr("9.9.9.9")}, Domains: []string{"corp.lan", "a.lan"}}
+	}
 	stopped := 0
 	stop := func() error { stopped++; return nil }
 	ctx := context.Background()
+	ip := netip.MustParseAddr("10.0.0.1")
 
-	p := &profile.Profile{}
-	withDNS(ctx, r, p, stop)
-	if len(calls) != 0 {
-		t.Fatalf("calls with no servers: %v", calls)
-	}
-
-	p.DNS = profile.DNS{Servers: []string{"10.0.0.1"}, Force: true}
-	fail = errors.New("boom") // Apply fails: stop still returned, tunnel kept
-	st := withDNS(ctx, r, p, stop)
-	if st == nil || stopped != 0 {
-		t.Fatal("tunnel must be kept")
-	}
-	calls, fail = nil, nil
-	if err := st(); err != nil || stopped != 1 {
-		t.Fatal("stop not called")
-	}
-	if !reflect.DeepEqual(calls, [][]string{{"revert", Iface}}) {
-		t.Fatalf("revert before stop expected: %v", calls)
+	f := &fakeDNS{}
+	if _, w := withDNS(ctx, f, &profile.Profile{}, nil, stop); f.applied != 0 || w != nil {
+		t.Fatal("no servers: nothing to do")
 	}
 
-	calls = nil
-	withDNS(ctx, r, p, stop)
-	want := [][]string{{"dns", Iface, "10.0.0.1"}, {"domain", Iface, "~."}, {"default-route", Iface, "true"}}
-	if !reflect.DeepEqual(calls, want) {
-		t.Fatalf("%v", calls)
+	// profile servers win, domains merged and deduplicated
+	p := &profile.Profile{DNS: profile.DNS{Servers: []string{"10.0.0.1"}, Force: true, Domains: []string{"a.lan"}}}
+	st, w := withDNS(ctx, f, p, push, stop)
+	if w != nil || !reflect.DeepEqual(f.servers, []netip.Addr{ip}) || !f.force || !reflect.DeepEqual(f.domains, []string{"a.lan", "corp.lan"}) {
+		t.Fatalf("%+v %v", f, w)
+	}
+	if err := st(); err != nil || stopped != 1 || f.reverts != 1 {
+		t.Fatal("revert then stop expected")
 	}
 
-	calls = nil
-	withDNS(ctx, &dns.Resolved{}, p, stop) // no binary: no call, no panic
-	withDNS(ctx, nil, p, stop)
+	// pushed used when the profile has none
+	f = &fakeDNS{}
+	withDNS(ctx, f, &profile.Profile{}, push, stop)
+	if !reflect.DeepEqual(f.servers, []netip.Addr{netip.MustParseAddr("9.9.9.9")}) {
+		t.Fatalf("%+v", f)
+	}
+
+	// Apply error: warning, tunnel kept
+	f = &fakeDNS{err: errors.New("boom")}
+	if st, w = withDNS(ctx, f, p, nil, stop); st == nil || len(w) != 1 {
+		t.Fatalf("%v", w)
+	}
+
+	// nil backend: warning; no servers at all: no warning
+	if _, w = withDNS(ctx, nil, p, nil, stop); len(w) != 1 {
+		t.Fatalf("%v", w)
+	}
+	if _, w = withDNS(ctx, nil, &profile.Profile{}, nil, stop); w != nil {
+		t.Fatalf("%v", w)
+	}
 }

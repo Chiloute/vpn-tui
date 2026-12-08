@@ -12,6 +12,7 @@ import (
 
 	"github.com/Chiloute/vpn-tui/daemon/internal/dns"
 	"github.com/Chiloute/vpn-tui/daemon/internal/netinfo"
+	"github.com/Chiloute/vpn-tui/daemon/internal/ovpn"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
 )
 
@@ -24,34 +25,58 @@ var teardownDelay = time.Second
 // ErrSecrets means required secrets are missing (messages never carry values).
 var ErrSecrets = errors.New("missing secrets")
 
-// withDNS applies the profile DNS on Iface (nothing when it has no servers) and returns stop preceded by a
-// best-effort Revert. An Apply failure only logs: the tunnel stays up (nft already blocks 53/853 outside it).
-func withDNS(ctx context.Context, r *dns.Resolved, p *profile.Profile, stop func() error) func() error {
-	if len(p.DNS.Servers) == 0 {
-		return stop
-	}
-	if r == nil || r.Bin == "" {
-		slog.Warn("dns: resolvectl unavailable, profile DNS not applied", "profile", p.ID)
-		return stop
-	}
+// pushedWait bounds the wait for the server-pushed DNS after CONNECTED (var for tests).
+var pushedWait = 200 * time.Millisecond
+
+// withDNS applies the DNS on Iface and returns stop preceded by a best-effort Revert, plus warnings for
+// the user. Servers: the profile's if any, else the pushed ones (pushed may be nil); domains: profile
+// plus pushed. A failure never kills the tunnel (nft already blocks 53/853 outside it).
+func withDNS(ctx context.Context, b dns.Backend, p *profile.Profile, pushed func() ovpn.Pushed, stop func() error) (func() error, []string) {
 	var addrs []netip.Addr
 	for _, s := range p.DNS.Servers {
 		a, err := netip.ParseAddr(s)
 		if err != nil {
 			slog.Warn("dns: invalid server", "profile", p.ID)
-			return stop
+			return stop, []string{"DNS: invalid server in profile, DNS not applied"}
 		}
 		addrs = append(addrs, a)
 	}
-	if err := r.Apply(ctx, Iface, addrs, p.DNS.Force); err != nil {
+	var pu ovpn.Pushed
+	if pushed != nil {
+		for end := time.Now().Add(pushedWait); ; {
+			if pu = pushed(); len(pu.DNS) > 0 || len(addrs) > 0 || !time.Now().Before(end) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if len(addrs) == 0 {
+		addrs = pu.DNS
+	}
+	if len(addrs) == 0 {
+		return stop, nil
+	}
+	doms := slices.Clone(p.DNS.Domains)
+	for _, d := range pu.Domains {
+		if !slices.Contains(doms, d) {
+			doms = append(doms, d)
+		}
+	}
+	if b == nil {
+		slog.Warn("dns: no backend, DNS not applied", "profile", p.ID)
+		return stop, []string{"DNS: no resolvectl/resolvconf available, DNS not applied"}
+	}
+	var warns []string
+	if err := b.Apply(ctx, Iface, addrs, doms, p.DNS.Force); err != nil {
 		slog.Warn("dns: cannot apply", "profile", p.ID, "err", err)
+		warns = []string{"DNS: cannot apply via " + b.Name() + ", DNS not applied"}
 	}
 	return func() error {
-		if err := r.Revert(context.WithoutCancel(ctx), Iface); err != nil {
+		if err := b.Revert(context.WithoutCancel(ctx), Iface); err != nil {
 			slog.Warn("dns: cannot revert", "err", err)
 		}
 		return stop()
-	}
+	}, warns
 }
 
 // tunnel implements state.Tunnel.

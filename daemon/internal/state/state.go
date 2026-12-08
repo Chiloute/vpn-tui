@@ -40,7 +40,7 @@ type Endpoint struct {
 }
 
 // Secrets is never logged nor persisted.
-type Secrets struct{ Username, Password, PrivateKey, PresharedKey string }
+type Secrets struct{ Username, Password, PrivateKey, PresharedKey, OTP string }
 
 func (Secrets) String() string   { return "[redacted]" }
 func (Secrets) GoString() string { return "[redacted]" }
@@ -49,7 +49,10 @@ type Info struct {
 	PID     int // OpenVPN process, 0 for WireGuard
 	Iface   string
 	LHOST   netip.Addr
+	LHOST6  netip.Addr
 	Learned []netip.Prefix
+	// Warnings are user-facing, secret-free notices raised while bringing the tunnel up (e.g. DNS not applied).
+	Warnings []string
 }
 
 type Spec struct {

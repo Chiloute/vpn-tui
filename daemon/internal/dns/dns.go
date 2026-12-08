@@ -33,10 +33,6 @@ type Resolvectl struct {
 	Run func(ctx context.Context, bin string, args ...string) error
 }
 
-// Resolved is the legacy name of Resolvectl; its Apply keeps the pre-Backend signature.
-// Deprecated: use Resolvectl once callers are rewired.
-type Resolved Resolvectl
-
 func run(ctx context.Context, bin string, args ...string) error {
 	if out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput(); err != nil {
 		return fmt.Errorf("%s %s: %w: %.200s", bin, args[0], err, out)
@@ -109,16 +105,6 @@ func (r *Resolvectl) Revert(ctx context.Context, iface string) error {
 		return errors.New("dns: invalid interface")
 	}
 	return r.call(ctx, "revert", iface)
-}
-
-// Apply is the legacy entry point (no split-DNS domains).
-func (r *Resolved) Apply(ctx context.Context, iface string, servers []netip.Addr, force bool) error {
-	return (*Resolvectl)(r).Apply(ctx, iface, servers, nil, force)
-}
-
-// Revert drops all per-link DNS settings of iface.
-func (r *Resolved) Revert(ctx context.Context, iface string) error {
-	return (*Resolvectl)(r).Revert(ctx, iface)
 }
 
 // Resolvconf drives openresolv's resolvconf. Run gets the stdin text too (nil: real exec).

@@ -18,7 +18,7 @@ type OpenVPN struct {
 	RunDir, Bin    string
 	User, Group    string
 	ConnectTimeout time.Duration
-	DNS            *dns.Resolved // nil: profile DNS is not applied
+	DNS            dns.Backend // nil: DNS is not applied (warned)
 }
 
 func (d OpenVPN) config(p *profile.Profile) (*ovpn.Config, error) {
@@ -65,7 +65,7 @@ func (d OpenVPN) Up(ctx context.Context, p *profile.Profile, s state.Secrets, ep
 		if s.Username == "" || s.Password == "" {
 			return nil, state.Info{}, fmt.Errorf("%w: missing username or password", ErrSecrets)
 		}
-		o.Username, o.Password = s.Username, s.Password
+		o.Username, o.Password, o.OTP = s.Username, s.Password, s.OTP
 	}
 	for _, e := range eps {
 		o.Remotes = append(o.Remotes, ovpn.Resolved{IP: e.IP, Port: e.Port, Proto: e.Proto})
@@ -78,13 +78,17 @@ func (d OpenVPN) Up(ctx context.Context, p *profile.Profile, s state.Secrets, ep
 	if !info.LHOST.Is4() {
 		info.LHOST, _ = netinfo.IPv4(Iface)
 	}
+	info.LHOST6, _ = netinfo.IPv6(Iface)
 	info.PID = proc.Pid()
-	return d.ovpnTunnel(ctx, p, proc), info, nil
+	t, warns := d.ovpnTunnel(ctx, p, proc)
+	info.Warnings = warns
+	return t, info, nil
 }
 
-func (d OpenVPN) ovpnTunnel(ctx context.Context, p *profile.Profile, proc *ovpn.Process) *tunnel {
-	return newTunnel(func(context.Context) <-chan struct{} { return proc.Dead() }, withDNS(ctx, d.DNS, p, proc.Stop),
-		func() (uint64, uint64) { return 0, 0 }, nil)
+func (d OpenVPN) ovpnTunnel(ctx context.Context, p *profile.Profile, proc *ovpn.Process) (*tunnel, []string) {
+	stop, warns := withDNS(ctx, d.DNS, p, proc.Pushed, proc.Stop)
+	return newTunnel(func(context.Context) <-chan struct{} { return proc.Dead() }, stop,
+		func() (uint64, uint64) { rx, tx, _ := netinfo.LinkStats(Iface); return rx, tx }, nil), warns
 }
 
 // Adopt re-attaches to the OpenVPN left by a previous daemon (comm checked by ovpn.Adopt).
@@ -98,5 +102,8 @@ func (d OpenVPN) Adopt(ctx context.Context, p *profile.Profile, iface string, pi
 	}
 	info := state.Info{PID: pid, Iface: Iface, Learned: learned()}
 	info.LHOST, _ = netinfo.IPv4(Iface)
-	return d.ovpnTunnel(ctx, p, proc), info, nil
+	info.LHOST6, _ = netinfo.IPv6(Iface)
+	t, warns := d.ovpnTunnel(ctx, p, proc)
+	info.Warnings = warns
+	return t, info, nil
 }
