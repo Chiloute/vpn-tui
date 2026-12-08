@@ -4,7 +4,7 @@ function __vpn_tui_ids
 end
 set -l c "__fish_seen_subcommand_from"
 complete -c vpn-tui -f
-complete -c vpn-tui -n __fish_use_subcommand -a "status import list up down lhost env logs panic-off scope forbid hosts edit rm notify"
+complete -c vpn-tui -n __fish_use_subcommand -a "status import list up down lhost env logs verify report panic-off scope forbid hosts edit rm notify"
 complete -c vpn-tui -n "$c status" -l json -l waybar -l watch
 complete -c vpn-tui -n "$c status" -l format -r
 complete -c vpn-tui -n "$c import" -l name -l id -r
@@ -22,3 +22,6 @@ complete -c vpn-tui -n "$c hosts" -a "add rm list"
 complete -c vpn-tui -n "$c edit" -l name -l tag -l color -l not-before -l not-after -l dns -l dns-domain -r
 complete -c vpn-tui -n "$c edit" -l ks -l internet -l require-scope -l nat -l record-egress -l dns-force -x -a "on off"
 complete -c vpn-tui -n "$c edit" -l ipv6 -x -a "block allow"
+complete -c vpn-tui -n "$c verify" -l json
+complete -c vpn-tui -n "$c report" -l since -l profile -r
+complete -c vpn-tui -n "$c report" -l md -l csv -l json

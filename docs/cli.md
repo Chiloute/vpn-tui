@@ -15,6 +15,8 @@ vpn-tui up <id> [--otp CODE]
 vpn-tui down
 vpn-tui lhost [-6]
 vpn-tui logs [--since 24h|7d|30m|RFC3339_DATE] [--json]
+vpn-tui verify [--json]
+vpn-tui report [--since 24h|7d|RFC3339_DATE] [--profile ID] [--md|--csv|--json]
 vpn-tui panic-off [--yes]
 vpn-tui scope add|rm|set <id> <cidr...> [-f FILE|-]
 vpn-tui forbid add|rm|set <id> <cidr...> [-f FILE|-]
@@ -160,6 +162,36 @@ Text format: `YYYY-MM-DD HH:MM:SS  <profile|->  <state>  <kind>  <detail>`, in l
 | 1 | Invalid `--since`. |
 | 3 | Daemon unreachable, access denied, RPC error. |
 
+### `verify`
+
+Calls the daemon diagnostics and prints the state, interface, applied DNS, routes, route leaks and the nft ruleset in force. `--json` prints the raw diagnostics result.
+
+| Code | Case |
+| --- | --- |
+| 0 | Armed, no route leak. |
+| 1 | Disarmed. |
+| 2 | Locked or reconnecting. |
+| 3 | Daemon unreachable, access denied, RPC error. |
+| 4 | Armed with at least one route leak. |
+
+### `report`
+
+Rebuilds the tunnel sessions from the journal (same source and 1000-event limit as `logs`; a warning on stderr tells when the limit is reached). A session starts at an `up` event (a `reconnected` event of the same profile is attached to the open session) and ends at `down`, `panic_off` or `lock`, or when another `up` supersedes it (end = last `drop`, else the new start). Otherwise it is `ongoing`.
+
+| Option | Effect | Default |
+| --- | --- | --- |
+| `--since` | Duration (`30m`, `24h`, `7d`) or RFC 3339 date. | `24h` |
+| `--profile` | Keep only this profile. | all |
+| `--md` / `--csv` / `--json` | Markdown table (local times) / RFC 4180 CSV / JSON array (UTC ISO 8601 times). | `--md` |
+
+Fields: profile, start, end (+ reason), duration, LHOST, LHOST6, endpoints, scope_sha256, egress IP (last `egress` event of the session), drops, reconnects, route leaks seen. Events from older daemons without `lhost=`, `scope_sha256=`... give empty fields. Exit codes: 0, 1 (invalid `--since` or conflicting formats), 3.
+
+Limits:
+- The daemon returns the 1000 NEWEST events since `--since`, so when the limit is reached the OLDEST sessions of the window may be missing. A warning goes to stderr and, in `--md` only, a `> WARNING: ...` line ends the output (`--csv` and `--json` stay pure). Narrow `--since`.
+- A session opened before `--since` is not reported (its `up` event is not read).
+- A session interrupted by a daemon restart (no `down`/`lock` event) stays `ongoing`.
+- CSV: text cells starting with `=`, `+`, `-`, `@`, TAB or CR are prefixed with `'` (spreadsheet formula injection); numeric columns are untouched. Quoting follows RFC 4180.
+
 ### `panic-off`
 
 Asks the daemon to remove the kill switch, stop the tunnel and clear its markers.
@@ -242,8 +274,9 @@ See [Desktop notifications](#desktop-notifications-vpn-tui-notify).
 | --- | --- |
 | 0 | Success (for `status`: state `armed`). |
 | 1 | Usage, validation or local error, unknown or active profile, daemon error `-32602`, `-32005` or `-32006` (profile commands); for `status`: state `disarmed`; for `lhost`: no LHOST. |
-| 2 | `status` only: state `locked` or `reconnecting`. |
+| 2 | `status` and `verify` only: state `locked` or `reconnecting`. |
 | 3 | Daemon unreachable, timeout, response outside the contract, or RPC error (access denied `-32001` included). |
+| 4 | `verify` only: armed with a route leak. |
 
 ## The `lhost` file
 

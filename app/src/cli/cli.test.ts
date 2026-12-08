@@ -652,3 +652,81 @@ test("up: OTP required on a TTY -> asks the OTP and retries once", async () => {
   expect(n.code).toBe(1);
   expect(n.err).toContain("OTP required");
 });
+
+// ---- verify / report ----
+
+const diag = (state: string, extra = {}) => ({ state, interface: state === "disarmed" ? null : "tun0", rules: state === "disarmed" ? null : "table inet vpn_tui {}", routes: ["10.0.0.0/24"], route_leaks: [], dns: { backend: "resolved", servers: ["10.0.0.1"], domains: [] }, handshake_age_s: null, ...extra });
+
+test.each([
+  ["disarmed", {}, 1], ["armed", {}, 0], ["armed", { route_leaks: ["10.9.0.0/24 via eth0"] }, 4], ["locked", {}, 2], ["reconnecting", {}, 2],
+])("verify %s %j -> %d", async (state, extra, code) => {
+  await serve(ok(diag(state, extra)));
+  const r = await run(["verify"]);
+  expect(r.code).toBe(code);
+  expect(r.out).toContain(`state     : ${state}`);
+  const j = await run(["verify", "--json"]);
+  expect(j.code).toBe(code);
+  expect(JSON.parse(j.out)).toEqual(diag(state, extra));
+});
+test("verify text content, unreachable -> 3", async () => {
+  await serve(ok(diag("armed")));
+  const r = await run(["verify"]);
+  for (const x of ["tun0", "resolved", "10.0.0.1", "10.0.0.0/24", "table inet vpn_tui"]) expect(r.out).toContain(x);
+  server!.close();
+  expect((await run(["verify"])).code).toBe(3);
+});
+
+const T = (m: number, s = 0) => `2026-12-01T10:${pad2(m)}:${pad2(s)}Z`;
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const jev = (time: string, profile: string | null, kind: string, detail = "") => ({ time, profile, state: "armed", kind, detail });
+const upd = (id: string, verb: string, lh: string, ep = "1.2.3.4:1194/udp") => `profile ${id} ${verb} on tun0 lhost=${lh} lhost6=- scope_sha256=abc endpoints=${ep}`;
+const journal = [
+  jev(T(0), "a", "up", upd("a", "active", "10.8.0.2")),
+  jev(T(1), "a", "egress", "203.0.113.5"),
+  jev(T(2), "a", "route_leak", "10.9.0.0/24"),
+  jev(T(3), "a", "route_leak", "cleared"),
+  jev(T(4), "a", "drop", "tunnel dropped"),
+  jev(T(5), "a", "up", upd("a", "reconnected", "10.8.0.3")),
+  jev(T(10), "a", "down"),
+  jev(T(20), "b", "up", "profile b active on tun0"), // old format
+  jev(T(21), "b", "drop", "tunnel dropped"),
+  jev(T(22), "b", "lock", "reconnection attempts exhausted"),
+  jev(T(30), "c", "up", upd("c", "active", "10.8.0.9", "1.1.1.1:1194/udp,2.2.2.2:1194/tcp")),
+];
+const reportRun = async (args: string[]) => { await serve(ok({ events: journal })); return run(["report", ...args]); };
+
+test("report --json: sessions, reconnect, drop then lock, ongoing, old format", async () => {
+  const r = await reportRun(["--json"]);
+  const s = JSON.parse(r.out);
+  expect(s.map((x: any) => x.profile)).toEqual(["a", "b", "c"]);
+  expect(s[0]).toMatchObject({ start: "2026-12-01T10:00:00.000Z", end: "2026-12-01T10:10:00.000Z", end_reason: "down", duration_s: 600, lhost: "10.8.0.3", egress_ip: "203.0.113.5", drops: 1, reconnects: 1, route_leaks: 1, scope_sha256: "abc" });
+  expect(s[1]).toMatchObject({ end: "2026-12-01T10:22:00.000Z", end_reason: "lock", drops: 1, lhost: "", scope_sha256: "", endpoints: "" });
+  expect(s[2]).toMatchObject({ end: null, end_reason: "ongoing", duration_s: null, endpoints: "1.1.1.1:1194/udp,2.2.2.2:1194/tcp" });
+});
+test("report --profile filter, md default", async () => {
+  const r = await reportRun(["--profile", "c"]);
+  const lines = r.out.split("\n");
+  expect(lines.length).toBe(3);
+  expect(lines[0]).toStartWith("| Profile |");
+  expect(lines[2]).toContain("ongoing");
+});
+test("report --csv escaping (RFC 4180)", async () => {
+  await serve(ok({ events: [jev(T(0), "a", "up", upd("a", "active", "10.8.0.2", 'x,"y"'))] }));
+  const r = await run(["report", "--csv"]);
+  const [h, row] = r.out.split("\r\n");
+  expect(h).toStartWith("profile,start,end,duration_s");
+  expect(row).toContain('"x,""y"""');
+});
+test("report --csv formula injection", async () => {
+  await serve(ok({ events: [jev(T(0), "a", "up", upd("a", "active", "10.8.0.2", "=cmd|x"))] }));
+  expect((await run(["report", "--csv"])).out).toContain(",'=cmd|x,");
+});
+test("report: truncation warning, bad since, conflicting formats", async () => {
+  await serve(ok({ events: Array.from({ length: 1000 }, (_, i) => jev(T(0, i % 60), null, "route_leak", "x")) }));
+  const md = await run(["report"]);
+  expect(md.err).toContain("1000");
+  expect(md.out).toContain("> WARNING: 1000 events read (daemon limit): the oldest sessions");
+  expect((await run(["report", "--json"])).out).not.toContain("WARNING");
+  expect((await run(["report", "--since", "zz"])).code).toBe(1);
+  expect((await run(["report", "--csv", "--json"])).code).toBe(1);
+});

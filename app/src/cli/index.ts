@@ -17,6 +17,8 @@ const USAGE = `Usage: vpn-tui status [--json | --format TEMPLATE | --waybar] [--
         vpn-tui down
         vpn-tui lhost [-6]
         vpn-tui logs [--since 24h|7d|30m|DATE_RFC3339] [--json]
+        vpn-tui verify [--json]
+        vpn-tui report [--since 24h|7d|RFC3339] [--profile ID] [--md|--csv|--json]
         vpn-tui panic-off [--yes]
         vpn-tui scope add|rm|set <id> <cidr...> [-f FILE|-]
         vpn-tui forbid add|rm|set <id> <cidr...> [-f FILE|-]
@@ -113,6 +115,120 @@ async function logsCmd(since: string, json: boolean, io: IO, socket?: string): P
   try {
     const { events } = (await call("logs", { since: iso }, { socket })) as unknown as { events: Ev[] };
     io.out(events.length === 0 ? (json ? "" : "No events") : events.map((e) => (json ? JSON.stringify(e) : formatEvent(e))).join("\n"));
+    return 0;
+  } catch (e) {
+    return rpcFailure(e, io);
+  }
+}
+
+// ---- verify / report (engagement evidence) ----
+
+type Diag = { state: Status["state"]; interface: string | null; rules: string | null; routes: string[]; route_leaks: string[]; dns: { backend: string | null; servers: string[]; domains: string[] } };
+
+async function verifyCmd(json: boolean, io: IO, socket?: string): Promise<number> {
+  try {
+    const d = (await call("diagnostics", undefined, { socket })) as unknown as Diag;
+    if (json) io.out(JSON.stringify(d));
+    else {
+      const l = (a: string[]) => a.join(", ") || "-";
+      io.out([
+        `state     : ${d.state}`,
+        `interface : ${d.interface ?? "-"}`,
+        `dns       : ${d.dns.backend ?? "-"} servers=${l(d.dns.servers)} domains=${l(d.dns.domains)}`,
+        `routes    : ${l(d.routes)}`,
+        `leaks     : ${l(d.route_leaks)}`,
+        `nft rules :${d.rules ? "\n" + d.rules.trimEnd() : " -"}`,
+      ].join("\n"));
+    }
+    if (d.state === "disarmed") return 1;
+    if (d.state !== "armed") return 2;
+    return d.route_leaks.length ? 4 : 0;
+  } catch (e) {
+    return rpcFailure(e, io);
+  }
+}
+
+type Session = {
+  profile: string; start: string; end: string | null; end_reason: string; duration_s: number | null;
+  lhost: string; lhost6: string; endpoints: string; scope_sha256: string; egress_ip: string;
+  drops: number; reconnects: number; route_leaks: number;
+};
+
+/** key=value tokens of an up detail; absent or "-" -> "" (old events have none). */
+const kv = (d: string, k: string) => {
+  const v = new RegExp(`(?:^|\\s)${k}=(\\S*)`).exec(d)?.[1] ?? "";
+  return v === "-" ? "" : v;
+};
+
+/** Events (oldest first) -> sessions. Single tunnel: at most one open session at a time. */
+export function buildSessions(events: Ev[]): Session[] {
+  const out: Session[] = [];
+  let cur: Session | undefined, lastDrop: string | undefined;
+  const close = (t: string, reason: string) => {
+    if (!cur) return;
+    cur.end = t;
+    cur.end_reason = reason;
+    cur.duration_s = Math.max(0, Math.round((Date.parse(t) - Date.parse(cur.start)) / 1000));
+    cur = undefined;
+  };
+  const fill = (s: Session, d: string) => {
+    s.lhost = kv(d, "lhost"); s.lhost6 = kv(d, "lhost6"); s.endpoints = kv(d, "endpoints"); s.scope_sha256 = kv(d, "scope_sha256");
+  };
+  for (const e of events) {
+    if (e.kind === "up") {
+      if (cur && cur.profile === e.profile && /\breconnected\b/.test(e.detail)) {
+        cur.reconnects++;
+        fill(cur, e.detail);
+        lastDrop = undefined;
+        continue;
+      }
+      if (cur) close(lastDrop ?? e.time, lastDrop ? "drop" : "superseded");
+      lastDrop = undefined;
+      cur = { profile: e.profile ?? "-", start: e.time, end: null, end_reason: "ongoing", duration_s: null, lhost: "", lhost6: "", endpoints: "", scope_sha256: "", egress_ip: "", drops: 0, reconnects: 0, route_leaks: 0 };
+      fill(cur, e.detail);
+      out.push(cur);
+    } else if (!cur) continue;
+    else if (e.kind === "drop") { cur.drops++; lastDrop = e.time; }
+    else if (e.kind === "egress") cur.egress_ip = e.detail;
+    else if (e.kind === "route_leak") { if (e.detail !== "cleared") cur.route_leaks++; }
+    else if (e.kind === "down" || e.kind === "panic_off" || e.kind === "lock") close(e.time, e.kind);
+  }
+  // shortcut: a trailing drop with no follow-up stays "ongoing" (reconnecting or daemon stopped), no heuristic
+  return out;
+}
+
+const fmtDur = (s: number) => `${Math.floor(s / 3600)}h${pad(Math.floor(s / 60) % 60)}m${pad(s % 60)}s`;
+const localTime = (t: string) => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
+// text cells starting with = + - @ TAB CR get a leading ' (spreadsheet formula injection); numbers are left alone
+const csvCell = (v: string | number) => {
+  const t = typeof v === "string" && /^[=+\-@\t\r]/.test(v) ? `'${v}` : String(v);
+  return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+};
+const mdCell = (v: string | number) => String(v).replace(/\|/g, "\\|").replace(/\n/g, " ") || "-";
+
+async function reportCmd(since: string, profile: string | undefined, fmt: "md" | "csv" | "json", io: IO, socket?: string): Promise<number> {
+  const iso = parseSince(since);
+  if (!iso) {
+    io.err(`Invalid duration: ${since} (expected: 30m, 24h, 7d or an RFC 3339 date)`);
+    return 1;
+  }
+  try {
+    const { events } = (await call("logs", { since: iso }, { socket })) as unknown as { events: Ev[] };
+    const trunc = events.length >= 1000;
+    if (trunc) io.err("warning: 1000 events read (daemon limit), the report may be truncated: use a more recent --since");
+    const ss = buildSessions(events).filter((s) => profile === undefined || s.profile === profile);
+    const iso8 = (t: string | null) => (t ? new Date(t).toISOString() : "");
+    const cols = ["profile", "start", "end", "duration_s", "end_reason", "lhost", "lhost6", "endpoints", "scope_sha256", "egress_ip", "drops", "reconnects", "route_leaks"] as const;
+    if (fmt === "json") io.out(JSON.stringify(ss.map((s) => ({ ...s, start: iso8(s.start), end: s.end ? iso8(s.end) : null }))));
+    else if (fmt === "csv") io.out([cols.join(","), ...ss.map((s) => cols.map((c) => csvCell(c === "start" || c === "end" ? iso8(s[c]) : (s[c] ?? ""))).join(","))].join("\r\n"));
+    else {
+      const h = ["Profile", "Start", "End", "Duration", "LHOST", "LHOST6", "Endpoints", "scope_sha256", "Egress IP", "Drops", "Reconnects", "Route leaks"];
+      io.out([
+        `| ${h.join(" | ")} |`, `|${h.map(() => " --- |").join("")}`,
+        ...ss.map((s) => `| ${[s.profile, localTime(s.start), s.end ? `${localTime(s.end)} (${s.end_reason})` : "ongoing", s.duration_s === null ? "-" : fmtDur(s.duration_s), s.lhost, s.lhost6, s.endpoints, s.scope_sha256, s.egress_ip, s.drops, s.reconnects, s.route_leaks].map(mdCell).join(" | ")} |`),
+        ...(trunc ? ["", "> WARNING: 1000 events read (daemon limit): the oldest sessions of the window may be missing — narrow --since"] : []),
+      ].join("\n"));
+    }
     return 0;
   } catch (e) {
     return rpcFailure(e, io);
@@ -559,6 +675,9 @@ export async function main(argv: string[], io: IO, socket?: string): Promise<num
         name: { type: "string" },
         id: { type: "string" },
         since: { type: "string" },
+        profile: { type: "string" },
+        md: { type: "boolean" },
+        csv: { type: "boolean" },
         yes: { type: "boolean" },
         file: { type: "string", short: "f" },
         tag: { type: "string", multiple: true },
@@ -631,6 +750,14 @@ export async function main(argv: string[], io: IO, socket?: string): Promise<num
   if (cmd === "rm") return rmCmd(rest, !!values.yes, io, socket);
   if (cmd === "notify" && rest.length === 0) return notifyCmd(socket);
   if (cmd === "logs" && rest.length === 0) return logsCmd(values.since ?? "24h", !!values.json, io, socket);
+  if (cmd === "verify" && rest.length === 0) return verifyCmd(!!values.json, io, socket);
+  if (cmd === "report" && rest.length === 0) {
+    if (+!!values.md + +!!values.csv + +!!values.json > 1) {
+      io.err("report: --md, --csv and --json are mutually exclusive");
+      return 1;
+    }
+    return reportCmd(values.since ?? "24h", values.profile, values.json ? "json" : values.csv ? "csv" : "md", io, socket);
+  }
   if (cmd === "panic-off" && rest.length === 0) return panicOffCmd(!!values.yes, io, socket);
   if (cmd === "lhost" && rest.length === 0) {
     try {
