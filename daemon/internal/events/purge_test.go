@@ -2,6 +2,7 @@ package events
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,5 +84,52 @@ func TestRunPurgeStops(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("not stopped")
+	}
+}
+
+func TestJournalChain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "j.jsonl")
+	b := NewBus(path)
+	now := time.Date(2026, 1, 20, 0, 0, 0, 0, time.UTC)
+	day := 24 * time.Hour
+	for i, k := range []string{"a", "b", "c", "d"} {
+		b.Publish(Event{Time: now.Add(time.Duration(i-5) * day), Kind: k})
+	}
+	if n, _ := Verify(path); n != 0 {
+		t.Fatalf("intact chain flagged at %d", n)
+	}
+	got, _ := b.Read(now.Add(-10*day), 0)
+	if j, _ := json.Marshal(got[0]); strings.Contains(string(j), "prev") {
+		t.Fatalf("prev leaked: %s", j)
+	}
+	orig, _ := os.ReadFile(path)
+	lines := strings.Split(strings.TrimSpace(string(orig)), "\n")
+
+	// modified line 2, deleted line 2
+	os.WriteFile(path, []byte(strings.Replace(string(orig), `"kind":"b"`, `"kind":"x"`, 1)), 0o640)
+	if n, _ := Verify(path); n != 3 {
+		t.Fatalf("modified: got %d", n)
+	}
+	os.WriteFile(path, []byte(strings.Join(append(lines[:1:1], lines[2:]...), "\n")+"\n"), 0o640)
+	if n, _ := Verify(path); n != 2 {
+		t.Fatalf("deleted: got %d", n)
+	}
+
+	// purge re-anchors
+	os.WriteFile(path, orig, 0o640)
+	b = NewBus(path)
+	if n, err := b.Purge(3*day, now); err != nil || n != 2 {
+		t.Fatalf("purge %d %v", n, err)
+	}
+	if n, _ := Verify(path); n != 0 {
+		t.Fatalf("after purge flagged at %d", n)
+	}
+	data, _ := os.ReadFile(path)
+	if !strings.Contains(string(data), "journal_rotated") || !strings.Contains(string(data), hashLine([]byte(lines[1]))) {
+		t.Fatalf("no rotation marker: %s", data)
+	}
+	b.Publish(Event{Kind: "after"})
+	if n, _ := Verify(path); n != 0 {
+		t.Fatalf("after publish flagged at %d", n)
 	}
 }

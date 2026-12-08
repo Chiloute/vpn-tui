@@ -60,6 +60,7 @@ func TestBus(t *testing.T) {
 		if err := json.Unmarshal(sc.Bytes(), &v); err != nil {
 			t.Fatal(err)
 		}
+		delete(v.(map[string]any), "prev") // journal-only field, never exposed
 		if err := sch.Validate(v); err != nil {
 			t.Fatalf("%s: %v", sc.Text(), err)
 		}

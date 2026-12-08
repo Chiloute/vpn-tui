@@ -30,6 +30,7 @@
     "--reconnect-max-attempts ${toString cfg.reconnect.maxAttempts}"
     "--reconnect-max-backoff ${cfg.reconnect.maxBackoff}"
     "--handshake-timeout ${cfg.handshakeTimeout}"
+    "--journal-max-age ${cfg.journalMaxAge}"
   ];
 
   hardening = {
@@ -92,6 +93,11 @@ in {
       type = duration;
       default = "180s";
       description = "WireGuard: the tunnel is considered dead after this long without a handshake.";
+    };
+    journalMaxAge = mkOption {
+      type = duration;
+      default = "168h";
+      description = "Retention of the events journal (older entries are purged).";
     };
     notify.enable = mkEnableOption "the vpn-tui-notify user unit for desktop notifications";
   };

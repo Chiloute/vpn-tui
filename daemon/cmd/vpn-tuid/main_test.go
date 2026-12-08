@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Chiloute/vpn-tui/daemon/internal/events"
 	"github.com/Chiloute/vpn-tui/daemon/internal/netinfo"
 	"github.com/Chiloute/vpn-tui/daemon/internal/nft"
 	"github.com/Chiloute/vpn-tui/daemon/internal/profile"
@@ -123,5 +124,22 @@ func TestExitNeverDisarms(t *testing.T) {
 	}
 	if slices.Contains(fw.calls, "Disarm") || downs.Load() != 0 || m.Status().State != state.Armed {
 		t.Fatalf("calls=%v downs=%d state=%s", fw.calls, downs.Load(), m.Status().State)
+	}
+}
+
+func TestVerifyJournalCmd(t *testing.T) {
+	o := testOpts(t)
+	os.MkdirAll(o.cacheDir, 0o750)
+	b := events.NewBus(o.journal())
+	b.Publish(events.Event{Kind: "up"})
+	b.Publish(events.Event{Kind: "down"})
+	var out bytes.Buffer
+	if err := verifyJournalCmd(o, &out); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(o.journal())
+	os.WriteFile(o.journal(), bytes.Replace(data, []byte(`"up"`), []byte(`"xx"`), 1), 0o640)
+	if err := verifyJournalCmd(o, &out); err == nil || !strings.Contains(err.Error(), "line 2") {
+		t.Fatalf("got %v", err)
 	}
 }

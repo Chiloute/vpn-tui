@@ -5,6 +5,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -46,6 +47,7 @@ func main() {
 	panicOff := flag.Bool("panic-off", false, "tear everything down (firewall, tunnel, markers) and exit; needs no daemon")
 	restoreLock := flag.Bool("restore-lock", false, "oneshot at boot: re-apply the kill switch lock if the armed marker exists, then exit")
 	resolvectl := flag.String("resolvectl", "", "resolvectl binary (default: looked up in PATH; none found: profile DNS disabled)")
+	verifyJ := flag.Bool("verify-journal", false, "check the events journal hash chain (uses --cache-dir); exit 1 at the first altered line")
 	ver := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 	if *ver {
@@ -65,6 +67,8 @@ func main() {
 	switch {
 	case *panicOff:
 		err = panicOffCmd(o, os.Stdout)
+	case *verifyJ:
+		err = verifyJournalCmd(o, os.Stdout)
 	case *restoreLock:
 		err = restoreLockCmd(o)
 	default:
@@ -101,6 +105,19 @@ func (o opts) manager(store *profile.Store) *state.Manager {
 	m.Reconnect.MaxAttempts = o.maxAttempts
 	m.Reconnect.Backoff = health.Backoff{Initial: time.Second, Max: o.maxBackoff}
 	return m
+}
+
+// verifyJournalCmd reports the first altered journal line as an error (exit 1).
+func verifyJournalCmd(o opts, out io.Writer) error {
+	n, err := events.Verify(o.journal())
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return fmt.Errorf("journal altered at line %d", n)
+	}
+	fmt.Fprintln(out, "journal intact")
+	return nil
 }
 
 // restoreLockCmd re-applies the lock from the marker (nothing to do without marker).
