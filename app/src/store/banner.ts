@@ -45,6 +45,7 @@ export type Banner = {
   leaks?: string[];
   lhost6?: string | null;
   engagement?: { label: string | null };
+  rec?: { on: boolean; error: string | null };
 };
 
 /** Mission label from the engagement window; null when none. Days if >=24h left, else hours, else minutes. */
@@ -69,7 +70,7 @@ export function bannerModel(
 ): Banner {
   const now = ctx.now ?? Date.now();
   if (!s) {
-    return { label: "○ DISCONNECTED", tone: "neutral", killswitch: false, lhost: null, scope: { cidrs: [], warning: null }, uptime: null, rate: null, profileColor: null, leaks: [], lhost6: null, engagement: { label: null } };
+    return { label: "○ DISCONNECTED", tone: "neutral", killswitch: false, lhost: null, scope: { cidrs: [], warning: null }, uptime: null, rate: null, profileColor: null, leaks: [], lhost6: null, engagement: { label: null }, rec: { on: false, error: null } };
   }
   let label = "○ DISCONNECTED";
   let tone: Banner["tone"] = "neutral";
@@ -102,5 +103,9 @@ export function bannerModel(
   }
   const profileColor = s.state === "disarmed" ? null : (prof?.color ?? null);
   const engagement = { label: engagementLabel(s.engagement ?? prof?.engagement, now) };
-  return { label, tone, killswitch: s.killswitch, lhost: s.lhost, scope: { cidrs, warning }, uptime, rate, profileColor, leaks: s.route_leaks ?? [], lhost6: s.lhost6 ?? null, engagement };
+  const on = !!s.evidence?.recording;
+  // asked for by the profile but not running: visible after a 5 s start-up grace (unknown `since` = past it)
+  const error = s.evidence?.last_error ?? (active && prof?.evidence?.enabled && !on && !(now - t <= 5000) ? "evidence requested but not recording" : null);
+  const rec = { on, error };
+  return { label, tone, killswitch: s.killswitch, lhost: s.lhost, scope: { cidrs, warning }, uptime, rate, profileColor, leaks: s.route_leaks ?? [], lhost6: s.lhost6 ?? null, engagement, rec };
 }

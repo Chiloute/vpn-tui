@@ -405,3 +405,34 @@ test("banner: connecting to daemon… before the first refresh, then unreachable
   await frames();
   expect(frame()).toContain("daemon unreachable");
 });
+
+test("checkEdit: evidence recipients and bounds", () => {
+  const ok = checkEdit({ name: "a", recipients: "age1" + "q".repeat(58) + "\nssh-ed25519 AAAAC3Nz user@host\nssh-rsa AAAAB3Nz", rotate_minutes: "15", rotate_mb: "4096", max_mb: "100" });
+  expect(ok.errors).toEqual({});
+  expect(ok.recipients.length).toBe(3);
+  const bad = checkEdit({ name: "a", recipients: "hello\nage1short", rotate_minutes: "0", rotate_mb: "4097", max_mb: "99", retention_days_pcap: "x", retention_days_flows: "3651" });
+  expect(Object.keys(bad.errors).sort()).toEqual(["max_mb", "recipients", "retention_days_flows", "retention_days_pcap", "rotate_mb", "rotate_minutes"]);
+});
+
+test("edit: evidence patch is minimal, full payload warns, bad recipient blocks", async () => {
+  const s = fakeStore({ profiles: [prof()] });
+  await mount(s, { width: 100, height: 60 });
+  await press("e");
+  await tabs(18); // ev_enabled, right after hosts
+  await press("enter");
+  await tabs(1); await press("enter"); // full_payload
+  expect(frame()).toContain("full packets contain credentials and client data");
+  await tabs(1); await type("not-a-key");
+  await press("ctrl+s");
+  expect(frame()).toContain("invalid recipient: not-a-key");
+  expect(s.updateProfile).not.toHaveBeenCalled();
+  for (let i = 0; i < 9; i++) t!.mockInput.pressBackspace();
+  await frames();
+  await type("ssh-ed25519 AAAAC3Nz me@host");
+  await press("ctrl+s");
+  expect(s.updateProfile).toHaveBeenCalledTimes(1);
+  const patch = s.updateProfile.mock.calls[0]![1] as { evidence: Record<string, unknown> };
+  expect(patch.evidence).toMatchObject({ enabled: true, full_payload: true, recipients: ["ssh-ed25519 AAAAC3Nz me@host"] });
+  expect(Object.keys(patch)).toEqual(["evidence"]);
+  expect(Object.keys(patch.evidence)).not.toContain("rotate_mb");
+});

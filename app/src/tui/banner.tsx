@@ -40,6 +40,9 @@ export function Banner() {
       <Show when={b().leaks?.length}>
         <text fg={theme.error} attributes={TextAttributes.BOLD} wrapMode="none" flexShrink={0}>{`⚠ ROUTE LEAK ${b().leaks!.length}`}</text>
       </Show>
+      <Show when={b().rec?.on || b().rec?.error}>
+        <text fg={b().rec!.error ? theme.error : theme.success} attributes={TextAttributes.BOLD} wrapMode="none" flexShrink={0}>{b().rec!.on ? "● REC" : "REC ✗"}</text>
+      </Show>
       <Show when={b().lhost6}>{(l) => <text fg={theme.text} wrapMode="none" flexShrink={0}>{`LHOST6 ${l()}`}</text>}</Show>
       <Show when={b().engagement?.label}>{(l) => <Badge label={l()} color={l() === "expiré" ? theme.error : theme.warning} />}</Show>
       <Show when={b().scope.warning} fallback={<Show when={scope()}><text fg={theme.text} wrapMode="none" flexShrink={0}>{`scope ${scope()}`}</text></Show>}>

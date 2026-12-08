@@ -156,6 +156,7 @@ function Detail() {
             <KeyValue label="NAT" value={pr().killswitch.nat ? "yes" : "no"} />
             <KeyValue label="Require scope" value={pr().killswitch.require_scope ? "yes" : "no"} />
             <KeyValue label="Engagement" value={pr().engagement ? `${date(pr().engagement!.not_before)} → ${date(pr().engagement!.not_after)}${pr().engagement!.record_egress ? " · egress recorded" : ""}` : "none"} />
+            <KeyValue label="Evidence" value={pr().evidence?.enabled ? `enabled · payload ${pr().evidence!.full_payload ? "C (full packets)" : "B (256 bytes)"} · ${pr().evidence!.recipients.length} recipient(s) · keep pcap ${pr().evidence!.retention_days_pcap}d, flows ${pr().evidence!.retention_days_flows}d` : "off"} />
             <KeyValue label="DNS" value={`${list(pr().dns.servers)}${pr().dns.force ? " (forced)" : ""}`} />
             <KeyValue label="DNS domains" value={list(pr().dns.domains)} />
             <KeyValue label="Hosts" value={Object.entries(pr().hosts ?? {}).map(([n, ip]) => `${n} → ${ip}`).join(", ") || "none"} />

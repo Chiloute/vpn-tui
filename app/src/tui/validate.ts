@@ -100,6 +100,11 @@ export function parseHosts(s: string): { hosts: Record<string, string>; bad: str
   return { hosts, bad };
 }
 
+/** Evidence recipients: one age / SSH public key per line (shape only, the daemon parses them). */
+export const RECIPIENT = /^(age1[a-z0-9]{50,}|ssh-ed25519 [A-Za-z0-9+/=]+( .*)?|ssh-rsa [A-Za-z0-9+/=]+( .*)?)$/;
+/** Evidence number bounds, same as the daemon schema. */
+export const EV_BOUNDS = { rotate_minutes: [1, 1440], rotate_mb: [1, 4096], max_mb: [100, 1048576], retention_days_pcap: [1, 3650], retention_days_flows: [1, 3650] } as const;
+
 /** Validates the editable fields of an existing profile. CIDR lists accept pasted text and come back canonical. */
 export function checkEdit(v: Record<string, string>) {
   const e: Errors = {};
@@ -130,5 +135,15 @@ export function checkEdit(v: Record<string, string>) {
   const h = parseHosts(v.hosts ?? "");
   if (h.bad.length) e.hosts = `expected "name ip" per line: ${h.bad.join(" | ")}`;
   else if (Object.keys(h.hosts).length > 256) e.hosts = "256 hosts maximum";
-  return { errors: e, tags, cidrs, exclude, forbidden, servers, domains, notBefore: nb, notAfter: na, hosts: h.hosts };
+  const recipients = lines(v.recipients ?? "");
+  const rb = badItems(recipients, (r) => RECIPIENT.test(r), "recipient");
+  if (rb) e.recipients = `${rb} (age1…, ssh-ed25519 …, ssh-rsa …)`;
+  const ev: Record<string, number> = {};
+  for (const [k, [lo, hi]] of Object.entries(EV_BOUNDS)) {
+    if (v[k] === undefined) continue; // field absent: not part of the patch
+    const t = v[k]!.trim();
+    if (!/^\d{1,8}$/.test(t) || Number(t) < lo || Number(t) > hi) e[k] = `integer between ${lo} and ${hi}`;
+    else ev[k] = Number(t);
+  }
+  return { errors: e, recipients, ev, tags, cidrs, exclude, forbidden, servers, domains, notBefore: nb, notAfter: na, hosts: h.hosts };
 }

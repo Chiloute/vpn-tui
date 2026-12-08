@@ -104,7 +104,7 @@ export const views = {
   edit: {
     id: "edit",
     title: "Edit",
-    role: "Form to create an OpenVPN or WireGuard profile (n), or to edit the selected profile (e): name, tags, color, scope (paste multi-line, CIDRs are normalised; a /0 or wide public range warns), forbidden, kill switch (require scope, NAT), DNS (domains, hosts), engagement window (not before / not after, record egress). A scope change asks for confirmation with the diff. The type and configuration cannot be changed: re-import the file.",
+    role: "Form to create an OpenVPN or WireGuard profile (n), or to edit the selected profile (e): name, tags, color, scope (paste multi-line, CIDRs are normalised; a /0 or wide public range warns), forbidden, kill switch (require scope, NAT), DNS (domains, hosts), engagement window (not before / not after, record egress), evidence capture (enabled, full payload, age/SSH recipients, rotation, quota, retention). A scope change asks for confirmation with the diff. The type and configuration cannot be changed: re-import the file.",
     actions: [
       "Move between fields, Enter on the button to save.",
       "Secrets (private key, password, sensitive PEM blocks) are masked and go through the keyring.",

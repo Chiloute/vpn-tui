@@ -1,5 +1,5 @@
 import "ilovetui/solid";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { testRender } from "@opentui/solid";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
@@ -135,6 +135,30 @@ for (const size of sizes) {
     t!.renderer.destroy();
     await mount(fakeStore({ profiles: ps, status: st }, bannerModel(st, ps, null)), { width: 140, height: 30 });
     expect(frame()).toContain("LHOST6");
+  });
+
+  test(`banner shows REC next to the leak at 80 columns, REC ✗ when missing ${tag}`, async () => {
+    const st = status({ route_leaks: ["10.10.0.0/16 via wlan0"], lhost6: "2001:db8:1234:5678:9abc:def0:1234:5678", evidence: { recording: true, dir: "/d", last_error: null } });
+    const ps = [prof("a")];
+    const narrow = await mount(fakeStore({ profiles: ps, status: st }, bannerModel(st, ps, null)), { width: 80, height: 30 });
+    for (const w of ["KILLSWITCH", "LHOST", "ROUTE LEAK 1", "● REC"]) expect(narrow.captureCharFrame()).toContain(w);
+    t!.renderer.destroy();
+    const bad = status({ evidence: { recording: false, dir: null, last_error: "tcpdump exited" } });
+    await mount(fakeStore({ profiles: ps, status: bad }, bannerModel(bad, ps, null)), { width: 80, height: 30 });
+    expect(frame()).toContain("REC ✗");
+  });
+
+  test(`conn view and detail show evidence ${tag}`, async () => {
+    const ev = { enabled: true, full_payload: true, recipients: ["age1a", "age1b"], rotate_minutes: 15, rotate_mb: 100, max_mb: 10240, retention_days_pcap: 7, retention_days_flows: 90 };
+    const st = status({ evidence: { recording: true, dir: "/var/lib/vpn-tui/evidence/a/x", last_error: null } });
+    const s = fakeStore({ profiles: [prof("a", { evidence: ev })], status: st });
+    s.diagnostics = mock(async () => ({ interface: "wg0", state: "up", handshake_age_s: 1, routes: [], route_leaks: [], dns: { backend: null, servers: [], domains: [] }, rules: "" })) as never;
+    await mount(s, { width: 140, height: 40 });
+    await press("d");
+    for (const w of ["payload C", "2 recipient(s)", "keep pcap 7d, flows 90d"]) expect(frame()).toContain(w);
+    setCurrentView("conn");
+    await frames(); await Bun.sleep(30); await frames();
+    expect(frame()).toContain("recording to /var/lib/vpn-tui/evidence/a/x");
   });
 
   test(`x: confirmation and cancel ${tag}`, async () => {

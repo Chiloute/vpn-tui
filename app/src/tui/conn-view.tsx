@@ -47,6 +47,9 @@ export function ConnView() {
               <text flexShrink={0} fg={theme.primary} wrapMode="none">{`tx ${spark(hist().map((h) => h.tx))}`}</text>
               <KeyValue label="Routes" value={list(d().routes)} />
               <text flexShrink={0} fg={d().route_leaks.length ? theme.error : theme.success}>{`Route leaks: ${d().route_leaks.length ? d().route_leaks.join(", ") : "none"}`}</text>
+              <Show when={state().status?.evidence?.last_error} fallback={<KeyValue label="Evidence" value={state().status?.evidence?.recording ? `recording to ${state().status!.evidence!.dir ?? "-"}` : "off"} />}>
+                {(e) => <text flexShrink={0} fg={theme.error}>{`Evidence: ${e()}`}</text>}
+              </Show>
               <Show
                 when={d().dns.servers.length || !wantDns()}
                 fallback={<text flexShrink={0} fg={theme.warning}>DNS: not applied</text>}

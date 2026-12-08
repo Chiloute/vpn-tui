@@ -104,6 +104,7 @@ const ksOf = (p: Profile): Ks => {
   const k = p.killswitch as unknown;
   return typeof k === "object" && k ? (k as Ks) : { enabled: !!k, allow_internet: false, block_ipv6: false };
 };
+const EV_DEFAULT = { enabled: false, full_payload: false, recipients: [] as string[], rotate_minutes: 15, rotate_mb: 100, max_mb: 10240, retention_days_pcap: 30, retention_days_flows: 365 };
 const flag = (b: boolean) => (b ? "1" : "0");
 
 const hostsText = (h: Record<string, string> = {}) => Object.entries(h).map(([n, ip]) => `${n} ${ip}`).join("\n");
@@ -122,6 +123,7 @@ function EditForm() {
   if (!p) return <><Header title="Edit" /><text fg={theme.muted}>Profile not found.</text></>;
   const ks = ksOf(p);
   const eng = p.engagement ?? { not_before: "", not_after: "", record_egress: false };
+  const evd = { ...EV_DEFAULT, ...p.evidence };
   const [values, setValues] = createStore<Values>({
     name: p.name, tags: p.tags.join(", "), color: p.color,
     cidrs: p.scope.cidrs.join("\n"), exclude: p.scope.exclude.join("\n"),
@@ -129,6 +131,9 @@ function EditForm() {
     dns: p.dns.servers.join(", "), force: flag(p.dns.force),
     forbidden: (p.scope.forbidden ?? []).join("\n"), require_scope: flag(!!ks.require_scope), nat: flag(!!ks.nat),
     not_before: eng.not_before, not_after: eng.not_after, record_egress: flag(eng.record_egress),
+    ev_enabled: flag(evd.enabled), full_payload: flag(evd.full_payload), recipients: evd.recipients.join("\n"),
+    rotate_minutes: String(evd.rotate_minutes), rotate_mb: String(evd.rotate_mb), max_mb: String(evd.max_mb),
+    retention_days_pcap: String(evd.retention_days_pcap), retention_days_flows: String(evd.retention_days_flows),
     domains: (p.dns.domains ?? []).join(", "), hosts: hostsText(p.hosts),
   });
   const [errors, setErrors] = createSignal<Errors>({});
@@ -164,6 +169,16 @@ function EditForm() {
     { kind: "toggle", id: "record_egress", label: "Record egress" },
     { kind: "text", id: "domains", label: "DNS domains", placeholder: "comma-separated" },
     { kind: "area", id: "hosts", label: "Hosts", rows: 3 },
+    { kind: "toggle", id: "ev_enabled", label: "Evidence" },
+    { kind: "toggle", id: "full_payload", label: "Full payload" },
+    { kind: "note", text: () => "full packets contain credentials and client data", color: theme.warning, when: () => values.full_payload === "1" },
+    { kind: "area", id: "recipients", label: "Recipients", rows: 2 },
+    { kind: "note", text: () => "one public key per line: age1…, ssh-ed25519 …, ssh-rsa …" },
+    { kind: "text", id: "rotate_minutes", label: "Rotate (min)" },
+    { kind: "text", id: "rotate_mb", label: "Rotate (MB)" },
+    { kind: "text", id: "max_mb", label: "Quota (MB)" },
+    { kind: "text", id: "retention_days_pcap", label: "Keep pcap (days)" },
+    { kind: "text", id: "retention_days_flows", label: "Keep flows (days)" },
     { kind: "button", id: "go", label: "Save" },
   ];
   const set = (id: string, v: string) => { setValues(id, v); if (errors()[id]) setErrors({ ...errors(), [id]: "" }); };
@@ -198,6 +213,9 @@ function EditForm() {
       { enabled: ks.enabled, allow_internet: ks.allow_internet, block_ipv6: ks.block_ipv6, require_scope: !!ks.require_scope, nat: !!ks.nat });
     sub("dns", { servers: c.servers, force: values.force === "1", domains: c.domains }, { servers: p!.dns.servers, force: p!.dns.force, domains: p!.dns.domains ?? [] });
     sub("engagement", { not_before: c.notBefore, not_after: c.notAfter, record_egress: values.record_egress === "1" }, { ...eng });
+    sub("evidence",
+      { enabled: values.ev_enabled === "1", full_payload: values.full_payload === "1", recipients: c.recipients, ...c.ev },
+      { ...evd });
     if (JSON.stringify(Object.entries(c.hosts).sort()) !== JSON.stringify(Object.entries(p!.hosts ?? {}).sort())) patch.hosts = c.hosts;
     const lines = [...scopeDiff("scope", p!.scope.cidrs, c.cidrs), ...scopeDiff("exclude", p!.scope.exclude, c.exclude), ...scopeDiff("forbidden", oldForbidden, c.forbidden)];
     if (!lines.length) return void send(patch);

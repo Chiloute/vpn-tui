@@ -275,6 +275,24 @@ test("bannerModel: color, leaks, lhost6, mission labels", () => {
   expect(lbl(2 * H, 9 * H)).toBe("commence dans 2h");
 });
 
+test("bannerModel: rec on, off, error, requested but not recording", () => {
+  const ev = (o: Partial<NonNullable<Status["evidence"]>>) => ({ recording: false, dir: null, last_error: null, ...o });
+  const on = { enabled: true, full_payload: false, recipients: ["age1x"], rotate_minutes: 15, rotate_mb: 100, max_mb: 10240, retention_days_pcap: 30, retention_days_flows: 365 };
+  const ps = [profile("a", { evidence: on }), profile("b")];
+  const now = Date.parse("2026-01-01T10:10:00Z");
+  const old = "2026-01-01T10:00:00Z";
+  const m = (o: Partial<Status>) => bannerModel(status({ state: "armed", profile: "a", since: old, ...o }), ps, null, { now }).rec;
+  expect(m({ evidence: ev({ recording: true, dir: "/d" }) })).toEqual({ on: true, error: null });
+  expect(m({ profile: "b" })).toEqual({ on: false, error: null });
+  expect(m({ evidence: ev({ recording: true, last_error: "disk full" }) })).toEqual({ on: true, error: "disk full" });
+  expect(m({ evidence: ev({}) })?.error).toContain("not recording");
+  expect(m({ evidence: ev({}), since: null })?.error).toContain("not recording");
+  const fresh = new Date(now - 2000).toISOString();
+  expect(m({ evidence: ev({}), since: fresh })?.error).toBeNull();
+  expect(m({ evidence: ev({ last_error: "boom" }), since: fresh })?.error).toBe("boom");
+  expect(bannerModel(status(), ps, null).rec).toEqual({ on: false, error: null });
+});
+
 test("inline-only .ovpn: keyring gets inline at import, up sends secrets.inline", async () => {
   const content = `client
 remote h 1194
